@@ -4,7 +4,11 @@ import type { MsgContext } from "./templating.js";
 import { setActivePluginRegistry } from "../plugins/runtime.js";
 import { createOutboundTestPlugin, createTestRegistry } from "../test-utils/channel-plugins.js";
 import { resolveCommandAuthorization } from "./command-auth.js";
-import { hasControlCommand, hasInlineCommandTokens } from "./command-detection.js";
+import {
+  hasControlCommand,
+  hasInlineCommandTokens,
+  isControlCommandMessage,
+} from "./command-detection.js";
 import { listChatCommands } from "./commands-registry.js";
 import { parseActivationCommand } from "./group-activation.js";
 import { parseSendPolicyCommand } from "./send-policy.js";
@@ -476,5 +480,13 @@ describe("control command parsing", () => {
         botUsername: "openclaw",
       }),
     ).toBe(true);
+  });
+
+  it("treats /new and /reset as control commands", () => {
+    expect(isControlCommandMessage("/new")).toBe(true);
+    expect(isControlCommandMessage("/new planning mode")).toBe(true);
+    expect(isControlCommandMessage("/reset")).toBe(true);
+    expect(isControlCommandMessage("/reset now")).toBe(true);
+    expect(isControlCommandMessage("reset now")).toBe(false);
   });
 });

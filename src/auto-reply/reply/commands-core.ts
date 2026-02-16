@@ -14,6 +14,7 @@ import { handleApproveCommand } from "./commands-approve.js";
 import { handleBashCommand } from "./commands-bash.js";
 import { handleCompactCommand } from "./commands-compact.js";
 import { handleConfigCommand, handleDebugCommand } from "./commands-config.js";
+import { handleDomainCommand } from "./commands-domain.js";
 import {
   handleCommandsListCommand,
   handleContextCommand,
@@ -56,6 +57,7 @@ export async function handleCommands(params: HandleCommandsParams): Promise<Comm
       handleContextCommand,
       handleWhoamiCommand,
       handleSubagentsCommand,
+      handleDomainCommand,
       handleConfigCommand,
       handleDebugCommand,
       handleModelsCommand,
@@ -82,6 +84,8 @@ export async function handleCommands(params: HandleCommandsParams): Promise<Comm
       commandSource: params.command.surface,
       senderId: params.command.senderId,
       cfg: params.cfg, // Pass config for LLM slug generation
+      resetReason: "manual_command",
+      implicitReset: false,
     });
     await triggerInternalHook(hookEvent);
 

@@ -38,6 +38,7 @@ import { buildThreadingToolContext, resolveEnforceFinalTag } from "./agent-runne
 import { createBlockReplyPayloadKey, type BlockReplyPipeline } from "./block-reply-pipeline.js";
 import { parseReplyDirectives } from "./reply-directives.js";
 import { applyReplyTagsToPayload, isRenderablePayload } from "./reply-payloads.js";
+import { triggerImplicitSessionResetHook } from "./reset-hooks.js";
 
 export type AgentRunLoopResult =
   | {
@@ -71,6 +72,7 @@ export async function runAgentTurnWithFallback(params: {
   shouldEmitToolResult: () => boolean;
   shouldEmitToolOutput: () => boolean;
   pendingToolTasks: Set<Promise<void>>;
+  resetSessionAfterContextOverflow: (reason: string) => Promise<boolean>;
   resetSessionAfterCompactionFailure: (reason: string) => Promise<boolean>;
   resetSessionAfterRoleOrderingConflict: (reason: string) => Promise<boolean>;
   isHeartbeat: boolean;
@@ -486,7 +488,9 @@ export async function runAgentTurnWithFallback(params: {
         embeddedError &&
         isContextOverflowError(embeddedError.message) &&
         !didResetAfterCompactionFailure &&
-        (await params.resetSessionAfterCompactionFailure(embeddedError.message))
+        (await (isCompactionFailureError(embeddedError.message)
+          ? params.resetSessionAfterCompactionFailure(embeddedError.message)
+          : params.resetSessionAfterContextOverflow(embeddedError.message)))
       ) {
         didResetAfterCompactionFailure = true;
         return {
@@ -530,6 +534,20 @@ export async function runAgentTurnWithFallback(params: {
           },
         };
       }
+      if (
+        isContextOverflow &&
+        !isCompactionFailure &&
+        !didResetAfterCompactionFailure &&
+        (await params.resetSessionAfterContextOverflow(message))
+      ) {
+        didResetAfterCompactionFailure = true;
+        return {
+          kind: "final",
+          payload: {
+            text: "⚠️ Context limit exceeded. I've reset our conversation to start fresh - please try again.\n\nTo prevent this, increase your compaction buffer by setting `agents.defaults.compaction.reserveTokensFloor` to 4000 or higher in your config.",
+          },
+        };
+      }
       if (isRoleOrderingError) {
         const didReset = await params.resetSessionAfterRoleOrderingConflict(message);
         if (didReset) {
@@ -556,6 +574,18 @@ export async function runAgentTurnWithFallback(params: {
         );
 
         try {
+          const prevEntry = params.getActiveSessionEntry();
+          if (prevEntry) {
+            await triggerImplicitSessionResetHook({
+              cfg: params.followupRun.run.config,
+              sessionKey,
+              sessionEntry: prevEntry,
+              previousSessionEntry: prevEntry,
+              reason: "session_corruption",
+              commandSource: "auto-reply:agent-runner-execution",
+            });
+          }
+
           // Delete transcript file if it exists
           if (corruptedSessionId) {
             const transcriptPath = resolveSessionTranscriptPath(corruptedSessionId);

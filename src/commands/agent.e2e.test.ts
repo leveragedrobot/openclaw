@@ -316,6 +316,36 @@ describe("agentCommand", () => {
     });
   });
 
+  it("handles control commands inline without invoking embedded agent", async () => {
+    await withTempHome(async (home) => {
+      const store = path.join(home, "sessions.json");
+      mockConfig(home, store);
+
+      await agentCommand({ message: "/domain list", to: "+1333" }, runtime);
+
+      expect(runEmbeddedPiAgent).not.toHaveBeenCalled();
+      const output = (runtime.log as MockInstance).mock.calls
+        .map((call) => String(call[0] ?? ""))
+        .join("\n");
+      expect(output).toContain("Domains (main)");
+    });
+  });
+
+  it("handles control commands with --session-id main alias", async () => {
+    await withTempHome(async (home) => {
+      const store = path.join(home, "sessions.json");
+      mockConfig(home, store);
+
+      await agentCommand({ message: "/domain list", sessionId: "main" }, runtime);
+
+      expect(runEmbeddedPiAgent).not.toHaveBeenCalled();
+      const output = (runtime.log as MockInstance).mock.calls
+        .map((call) => String(call[0] ?? ""))
+        .join("\n");
+      expect(output).toContain("Domains (main)");
+    });
+  });
+
   it("passes through telegram accountId when delivering", async () => {
     await withTempHome(async (home) => {
       const store = path.join(home, "sessions.json");

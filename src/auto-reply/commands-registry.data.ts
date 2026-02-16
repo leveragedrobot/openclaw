@@ -274,6 +274,33 @@ function buildChatCommands(): ChatCommandDefinition[] {
       argsMenu: "auto",
     }),
     defineChatCommand({
+      key: "domain",
+      nativeName: "domain",
+      description: "Manage persistent domain routing.",
+      textAlias: "/domain",
+      category: "management",
+      args: [
+        {
+          name: "action",
+          description: "list | stats | add | remove | promote | help",
+          type: "string",
+          choices: ["list", "stats", "add", "remove", "promote", "help"],
+        },
+        {
+          name: "domain",
+          description: "Domain id",
+          type: "string",
+        },
+        {
+          name: "value",
+          description: "Optional keywords",
+          type: "string",
+          captureRemaining: true,
+        },
+      ],
+      argsMenu: "auto",
+    }),
+    defineChatCommand({
       key: "config",
       nativeName: "config",
       description: "Show or set config values.",

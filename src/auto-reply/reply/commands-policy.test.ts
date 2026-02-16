@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
 import type { MsgContext } from "../templating.js";
@@ -144,6 +147,159 @@ describe("handleCommands /allowlist", () => {
       entry: "789",
     });
     expect(result.reply?.text).toContain("DM allowlist added");
+  });
+});
+
+describe("handleCommands /domain", () => {
+  it("lists configured domains and promoted topics", async () => {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-domain-cmd-"));
+    const statePath = path.join(workspaceDir, "memory", "domains", ".router-state.json");
+    await fs.mkdir(path.dirname(statePath), { recursive: true });
+    await fs.writeFile(
+      statePath,
+      JSON.stringify(
+        {
+          version: 1,
+          catchAllMessages: 9,
+          promotedDomains: ["gardening"],
+          topics: {
+            gardening: {
+              count: 5,
+              days: { "2026-02-15": 5 },
+              lastSeenAt: Date.now(),
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+
+    const cfg = {
+      commands: { text: true },
+      agents: {
+        defaults: {
+          domainRouter: {
+            enabled: true,
+            defaultDomain: "general",
+            domains: [{ id: "work", keywords: ["project", "meeting"] }],
+          },
+        },
+      },
+    } as OpenClawConfig;
+    const params = buildParams("/domain list", cfg);
+    params.workspaceDir = workspaceDir;
+
+    const result = await handleCommands(params);
+
+    expect(result.shouldContinue).toBe(false);
+    expect(result.reply?.text).toContain("Domains (main)");
+    expect(result.reply?.text).toContain("Default domain: general");
+    expect(result.reply?.text).toContain("work");
+    expect(result.reply?.text).toContain("Promoted topics: gardening");
+  });
+
+  it("adds a domain by updating config", async () => {
+    readConfigFileSnapshotMock.mockResolvedValueOnce({
+      valid: true,
+      parsed: {
+        agents: {
+          defaults: {
+            domainRouter: {
+              enabled: true,
+              defaultDomain: "general",
+              domains: [],
+            },
+          },
+        },
+      },
+    });
+    validateConfigObjectWithPluginsMock.mockImplementationOnce((config: unknown) => ({
+      ok: true,
+      config,
+    }));
+
+    const cfg = {
+      commands: { text: true, config: true },
+      channels: { telegram: { allowFrom: ["*"], configWrites: true } },
+    } as OpenClawConfig;
+    const params = buildParams("/domain add work project meeting", cfg);
+
+    const result = await handleCommands(params);
+
+    expect(result.shouldContinue).toBe(false);
+    expect(writeConfigFileMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agents: expect.objectContaining({
+          defaults: expect.objectContaining({
+            domainRouter: expect.objectContaining({
+              domains: expect.arrayContaining([
+                expect.objectContaining({
+                  id: "work",
+                  keywords: expect.arrayContaining(["work", "project", "meeting"]),
+                }),
+              ]),
+            }),
+          }),
+        }),
+      }),
+    );
+    expect(result.reply?.text).toContain('Domain "work"');
+  });
+
+  it("blocks domain edits when commands.config is disabled", async () => {
+    const cfg = {
+      commands: { text: true, config: false },
+      channels: { telegram: { allowFrom: ["*"], configWrites: true } },
+    } as OpenClawConfig;
+    const params = buildParams("/domain add work", cfg);
+
+    const result = await handleCommands(params);
+
+    expect(result.shouldContinue).toBe(false);
+    expect(result.reply?.text).toContain("/domain edits are disabled");
+  });
+
+  it("promotes a domain and writes router state", async () => {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-domain-cmd-"));
+    readConfigFileSnapshotMock.mockResolvedValueOnce({
+      valid: true,
+      parsed: {
+        agents: {
+          defaults: {
+            domainRouter: {
+              enabled: true,
+              defaultDomain: "general",
+              domains: [],
+            },
+          },
+        },
+      },
+    });
+    validateConfigObjectWithPluginsMock.mockImplementationOnce((config: unknown) => ({
+      ok: true,
+      config,
+    }));
+
+    const cfg = {
+      commands: { text: true, config: true },
+      channels: { telegram: { allowFrom: ["*"], configWrites: true } },
+    } as OpenClawConfig;
+    const params = buildParams("/domain promote gardening soil plants", cfg);
+    params.workspaceDir = workspaceDir;
+
+    const result = await handleCommands(params);
+
+    expect(result.shouldContinue).toBe(false);
+    expect(result.reply?.text).toContain('Domain "gardening" promoted');
+    const statePath = path.join(workspaceDir, "memory", "domains", ".router-state.json");
+    const state = JSON.parse(await fs.readFile(statePath, "utf-8")) as {
+      promotedDomains: string[];
+      topics: Record<string, { promotedAt?: number }>;
+    };
+    expect(state.promotedDomains).toContain("gardening");
+    expect(state.topics.gardening?.promotedAt).toBeTypeOf("number");
   });
 });
 

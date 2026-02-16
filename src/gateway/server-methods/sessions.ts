@@ -317,6 +317,8 @@ export const sessionsHandlers: GatewayRequestHandlers = {
         previousSessionEntry: entry,
         commandSource: "gateway:sessions.reset",
         cfg,
+        resetReason: "gateway_sessions_reset",
+        implicitReset: false,
       },
     );
     await triggerInternalHook(hookEvent);

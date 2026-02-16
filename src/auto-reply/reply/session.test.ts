@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
 import { saveSessionStore } from "../../config/sessions.js";
+import * as internalHooks from "../../hooks/internal-hooks.js";
 import { initSessionState } from "./session.js";
 
 let suiteRoot = "";
@@ -257,6 +258,70 @@ describe("initSessionState RawBody", () => {
   });
 });
 
+describe("initSessionState domain routing", () => {
+  it("routes main-session messages into configured domains", async () => {
+    const root = await makeCaseDir("openclaw-domain-route-");
+    const storePath = path.join(root, "sessions.json");
+    const workspaceDir = path.join(root, "workspace");
+    const cfg = {
+      session: { store: storePath, mainKey: "main" },
+      agents: {
+        list: [{ id: "main", default: true }],
+        defaults: {
+          workspace: workspaceDir,
+          domainRouter: {
+            enabled: true,
+            defaultDomain: "general",
+            domains: [{ id: "cerebro", keywords: ["trading", "portfolio"] }],
+          },
+        },
+      },
+    } as OpenClawConfig;
+
+    const result = await initSessionState({
+      ctx: {
+        Body: "I want to adjust my portfolio strategy this week",
+        SessionKey: "agent:main:main",
+      },
+      cfg,
+      commandAuthorized: true,
+    });
+
+    expect(result.sessionKey).toBe("agent:main:domain:cerebro");
+  });
+
+  it("does not route slash commands away from the main session", async () => {
+    const root = await makeCaseDir("openclaw-domain-command-");
+    const storePath = path.join(root, "sessions.json");
+    const workspaceDir = path.join(root, "workspace");
+    const cfg = {
+      session: { store: storePath, mainKey: "main" },
+      agents: {
+        list: [{ id: "main", default: true }],
+        defaults: {
+          workspace: workspaceDir,
+          domainRouter: {
+            enabled: true,
+            defaultDomain: "general",
+            domains: [{ id: "cerebro", keywords: ["trading", "portfolio"] }],
+          },
+        },
+      },
+    } as OpenClawConfig;
+
+    const result = await initSessionState({
+      ctx: {
+        Body: "/status",
+        SessionKey: "agent:main:main",
+      },
+      cfg,
+      commandAuthorized: true,
+    });
+
+    expect(result.sessionKey).toBe("agent:main:main");
+  });
+});
+
 describe("initSessionState reset policy", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -344,6 +409,52 @@ describe("initSessionState reset policy", () => {
 
     expect(result.isNewSession).toBe(true);
     expect(result.sessionId).not.toBe(existingSessionId);
+  });
+
+  it("fires implicit reset hook on stale-policy session resets", async () => {
+    vi.setSystemTime(new Date(2026, 0, 18, 5, 30, 0));
+    const root = await makeCaseDir("openclaw-reset-stale-hook-");
+    const storePath = path.join(root, "sessions.json");
+    const sessionKey = "agent:main:whatsapp:dm:stale-hook";
+    const existingSessionId = "stale-hook-session-id";
+
+    await saveSessionStore(storePath, {
+      [sessionKey]: {
+        sessionId: existingSessionId,
+        updatedAt: new Date(2026, 0, 18, 4, 45, 0).getTime(),
+      },
+    });
+
+    const hookSpy = vi.spyOn(internalHooks, "triggerInternalHook").mockResolvedValue();
+    const cfg = {
+      session: {
+        store: storePath,
+        reset: { mode: "daily", atHour: 4, idleMinutes: 30 },
+      },
+    } as OpenClawConfig;
+    const result = await initSessionState({
+      ctx: { Body: "hello", SessionKey: sessionKey },
+      cfg,
+      commandAuthorized: true,
+    });
+
+    expect(result.isNewSession).toBe(true);
+    expect(result.sessionId).not.toBe(existingSessionId);
+    expect(hookSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "command",
+        action: "reset",
+        sessionKey,
+        context: expect.objectContaining({
+          implicitReset: true,
+          resetReason: "stale_policy",
+          previousSessionEntry: expect.objectContaining({
+            sessionId: existingSessionId,
+          }),
+        }),
+      }),
+    );
+    hookSpy.mockRestore();
   });
 
   it("uses per-type overrides for thread sessions", async () => {

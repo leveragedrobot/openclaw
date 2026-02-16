@@ -38,6 +38,7 @@ import { resolveBlockStreamingCoalescing } from "./block-streaming.js";
 import { createFollowupRunner } from "./followup-runner.js";
 import { enqueueFollowupRun, type FollowupRun, type QueueSettings } from "./queue.js";
 import { createReplyToModeFilterForChannel, resolveReplyToMode } from "./reply-threading.js";
+import { triggerImplicitSessionResetHook, type ImplicitResetReason } from "./reset-hooks.js";
 import { incrementRunCompactionCount, persistRunSessionUsage } from "./session-run-accounting.js";
 import { createTypingSignaler } from "./typing-mode.js";
 
@@ -229,11 +230,13 @@ export async function runReplyAgent(params: {
   type SessionResetOptions = {
     failureLabel: string;
     buildLogMessage: (nextSessionId: string) => string;
+    resetReason: ImplicitResetReason;
     cleanupTranscripts?: boolean;
   };
   const resetSession = async ({
     failureLabel,
     buildLogMessage,
+    resetReason,
     cleanupTranscripts,
   }: SessionResetOptions): Promise<boolean> => {
     if (!sessionKey || !activeSessionStore || !storePath) {
@@ -244,6 +247,14 @@ export async function runReplyAgent(params: {
       return false;
     }
     const prevSessionId = cleanupTranscripts ? prevEntry.sessionId : undefined;
+    await triggerImplicitSessionResetHook({
+      cfg,
+      sessionKey,
+      sessionEntry: prevEntry,
+      previousSessionEntry: prevEntry,
+      reason: resetReason,
+      commandSource: "auto-reply:agent-runner",
+    });
     const nextSessionId = crypto.randomUUID();
     const nextEntry: SessionEntry = {
       ...prevEntry,
@@ -251,6 +262,10 @@ export async function runReplyAgent(params: {
       updatedAt: Date.now(),
       systemSent: false,
       abortedLastRun: false,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      totalTokensFresh: true,
     };
     const agentId = resolveAgentIdFromSessionKey(sessionKey);
     const nextSessionFile = resolveSessionTranscriptPath(
@@ -296,12 +311,21 @@ export async function runReplyAgent(params: {
       failureLabel: "compaction failure",
       buildLogMessage: (nextSessionId) =>
         `Auto-compaction failed (${reason}). Restarting session ${sessionKey} -> ${nextSessionId} and retrying.`,
+      resetReason: "compaction_failure",
+    });
+  const resetSessionAfterContextOverflow = async (reason: string): Promise<boolean> =>
+    resetSession({
+      failureLabel: "context overflow",
+      buildLogMessage: (nextSessionId) =>
+        `Context overflow (${reason}). Restarting session ${sessionKey} -> ${nextSessionId} and retrying.`,
+      resetReason: "context_overflow",
     });
   const resetSessionAfterRoleOrderingConflict = async (reason: string): Promise<boolean> =>
     resetSession({
       failureLabel: "role ordering conflict",
       buildLogMessage: (nextSessionId) =>
         `Role ordering conflict (${reason}). Restarting session ${sessionKey} -> ${nextSessionId}.`,
+      resetReason: "role_ordering",
       cleanupTranscripts: true,
     });
   try {
@@ -320,6 +344,7 @@ export async function runReplyAgent(params: {
       shouldEmitToolResult,
       shouldEmitToolOutput,
       pendingToolTasks,
+      resetSessionAfterContextOverflow,
       resetSessionAfterCompactionFailure,
       resetSessionAfterRoleOrderingConflict,
       isHeartbeat,

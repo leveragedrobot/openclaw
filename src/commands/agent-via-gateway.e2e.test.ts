@@ -95,6 +95,34 @@ describe("agentCliCommand", () => {
     }
   });
 
+  it("accepts explicit sessionKey for routing", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-agent-cli-"));
+    const store = path.join(dir, "sessions.json");
+    mockConfig(store);
+
+    vi.mocked(callGateway).mockResolvedValue({
+      runId: "idem-1",
+      status: "ok",
+      result: {
+        payloads: [{ text: "ok" }],
+        meta: { stub: true },
+      },
+    });
+
+    try {
+      await agentCliCommand({ message: "hi", sessionKey: "agent:main:domain:work" }, runtime);
+
+      expect(callGateway).toHaveBeenCalledTimes(1);
+      const args = vi.mocked(callGateway).mock.calls[0]?.[0] as {
+        params?: { sessionKey?: string; to?: string };
+      };
+      expect(args.params?.sessionKey).toBe("agent:main:domain:work");
+      expect(args.params?.to).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("skips gateway when --local is set", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-agent-cli-"));
     const store = path.join(dir, "sessions.json");

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as sessions from "../../config/sessions.js";
+import * as internalHooks from "../../hooks/internal-hooks.js";
 import {
   createMinimalRun,
   getRunEmbeddedPiAgentMock,
@@ -277,7 +278,15 @@ describe("runReplyAgent typing (heartbeat)", () => {
       const sessionId = "session";
       const storePath = path.join(stateDir, "sessions", "sessions.json");
       const transcriptPath = sessions.resolveSessionTranscriptPath(sessionId);
-      const sessionEntry = { sessionId, updatedAt: Date.now(), sessionFile: transcriptPath };
+      const sessionEntry = {
+        sessionId,
+        updatedAt: Date.now(),
+        sessionFile: transcriptPath,
+        inputTokens: 11,
+        outputTokens: 22,
+        totalTokens: 33,
+        totalTokensFresh: false,
+      };
       const sessionStore = { main: sessionEntry };
 
       await fs.mkdir(path.dirname(storePath), { recursive: true });
@@ -285,6 +294,11 @@ describe("runReplyAgent typing (heartbeat)", () => {
       await fs.mkdir(path.dirname(transcriptPath), { recursive: true });
       await fs.writeFile(transcriptPath, "ok", "utf-8");
 
+      const hookSpy = vi
+        .spyOn(internalHooks, "triggerInternalHook")
+        .mockImplementation(async () => {
+          expect(sessionStore.main.sessionId).toBe(sessionId);
+        });
       runEmbeddedPiAgentMock.mockImplementationOnce(async () => {
         throw new Error(
           'Context overflow: Summarization failed: 400 {"message":"prompt is too long"}',
@@ -306,9 +320,27 @@ describe("runReplyAgent typing (heartbeat)", () => {
       });
       expect(payload.text?.toLowerCase()).toContain("reset");
       expect(sessionStore.main.sessionId).not.toBe(sessionId);
+      expect(sessionStore.main.inputTokens).toBe(0);
+      expect(sessionStore.main.outputTokens).toBe(0);
+      expect(sessionStore.main.totalTokens).toBe(0);
+      expect(sessionStore.main.totalTokensFresh).toBe(true);
+      expect(hookSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "command",
+          action: "reset",
+          context: expect.objectContaining({
+            implicitReset: true,
+            resetReason: "compaction_failure",
+            previousSessionEntry: expect.objectContaining({
+              sessionId,
+            }),
+          }),
+        }),
+      );
 
       const persisted = JSON.parse(await fs.readFile(storePath, "utf-8"));
       expect(persisted.main.sessionId).toBe(sessionStore.main.sessionId);
+      hookSpy.mockRestore();
     });
   });
 
@@ -325,13 +357,18 @@ describe("runReplyAgent typing (heartbeat)", () => {
       await fs.mkdir(path.dirname(transcriptPath), { recursive: true });
       await fs.writeFile(transcriptPath, "ok", "utf-8");
 
+      const hookSpy = vi
+        .spyOn(internalHooks, "triggerInternalHook")
+        .mockImplementation(async () => {
+          expect(sessionStore.main.sessionId).toBe(sessionId);
+        });
       runEmbeddedPiAgentMock.mockImplementationOnce(async () => ({
         payloads: [{ text: "Context overflow: prompt too large", isError: true }],
         meta: {
           durationMs: 1,
           error: {
             kind: "context_overflow",
-            message: 'Context overflow: Summarization failed: 400 {"message":"prompt is too long"}',
+            message: "Context overflow: prompt exceeds model context window",
           },
         },
       }));
@@ -351,9 +388,129 @@ describe("runReplyAgent typing (heartbeat)", () => {
       });
       expect(payload.text?.toLowerCase()).toContain("reset");
       expect(sessionStore.main.sessionId).not.toBe(sessionId);
+      expect(hookSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "command",
+          action: "reset",
+          context: expect.objectContaining({
+            implicitReset: true,
+            resetReason: "context_overflow",
+            previousSessionEntry: expect.objectContaining({
+              sessionId,
+            }),
+          }),
+        }),
+      );
 
       const persisted = JSON.parse(await fs.readFile(storePath, "utf-8"));
       expect(persisted.main.sessionId).toBe(sessionStore.main.sessionId);
+      hookSpy.mockRestore();
+    });
+  });
+
+  it("retries after thrown context overflow errors by resetting the session", async () => {
+    await withTempStateDir(async (stateDir) => {
+      const sessionId = "session";
+      const storePath = path.join(stateDir, "sessions", "sessions.json");
+      const transcriptPath = sessions.resolveSessionTranscriptPath(sessionId);
+      const sessionEntry = { sessionId, updatedAt: Date.now(), sessionFile: transcriptPath };
+      const sessionStore = { main: sessionEntry };
+
+      await fs.mkdir(path.dirname(storePath), { recursive: true });
+      await fs.writeFile(storePath, JSON.stringify(sessionStore), "utf-8");
+      await fs.mkdir(path.dirname(transcriptPath), { recursive: true });
+      await fs.writeFile(transcriptPath, "ok", "utf-8");
+
+      const hookSpy = vi.spyOn(internalHooks, "triggerInternalHook").mockResolvedValue();
+      runEmbeddedPiAgentMock.mockImplementationOnce(async () => {
+        throw new Error("Context overflow: prompt exceeds model context window");
+      });
+
+      const { run } = createMinimalRun({
+        sessionEntry,
+        sessionStore,
+        sessionKey: "main",
+        storePath,
+      });
+      const res = await run();
+
+      expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(1);
+      const payload = Array.isArray(res) ? res[0] : res;
+      expect(payload).toMatchObject({
+        text: expect.stringContaining("Context limit exceeded"),
+      });
+      expect(payload.text?.toLowerCase()).toContain("reset");
+      expect(sessionStore.main.sessionId).not.toBe(sessionId);
+      expect(hookSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "command",
+          action: "reset",
+          context: expect.objectContaining({
+            implicitReset: true,
+            resetReason: "context_overflow",
+            previousSessionEntry: expect.objectContaining({
+              sessionId,
+            }),
+          }),
+        }),
+      );
+
+      const persisted = JSON.parse(await fs.readFile(storePath, "utf-8"));
+      expect(persisted.main.sessionId).toBe(sessionStore.main.sessionId);
+      hookSpy.mockRestore();
+    });
+  });
+
+  it("continues on the same domain key after overflow reset with a new session id", async () => {
+    await withTempStateDir(async (stateDir) => {
+      const sessionId = "session";
+      const sessionKey = "agent:main:domain:coding";
+      const storePath = path.join(stateDir, "sessions", "sessions.json");
+      const transcriptPath = sessions.resolveSessionTranscriptPath(sessionId);
+      const sessionEntry = { sessionId, updatedAt: Date.now(), sessionFile: transcriptPath };
+      const sessionStore = { [sessionKey]: sessionEntry };
+
+      await fs.mkdir(path.dirname(storePath), { recursive: true });
+      await fs.writeFile(storePath, JSON.stringify(sessionStore), "utf-8");
+      await fs.mkdir(path.dirname(transcriptPath), { recursive: true });
+      await fs.writeFile(transcriptPath, "ok", "utf-8");
+
+      runEmbeddedPiAgentMock
+        .mockImplementationOnce(async () => {
+          throw new Error("Context overflow: prompt exceeds model context window");
+        })
+        .mockImplementationOnce(async () => ({
+          payloads: [{ text: "domain follow-up ok" }],
+          meta: { durationMs: 1 },
+        }));
+
+      const { run } = createMinimalRun({
+        sessionEntry,
+        sessionStore,
+        sessionKey,
+        storePath,
+      });
+
+      const first = await run();
+      const firstPayload = Array.isArray(first) ? first[0] : first;
+      expect(firstPayload).toMatchObject({
+        text: expect.stringContaining("Context limit exceeded"),
+      });
+
+      const rotatedSessionId = sessionStore[sessionKey]?.sessionId;
+      expect(rotatedSessionId).toBeDefined();
+      expect(rotatedSessionId).not.toBe(sessionId);
+
+      const second = await run();
+      const secondPayload = Array.isArray(second) ? second[0] : second;
+      expect(secondPayload).toMatchObject({ text: "domain follow-up ok" });
+      expect(sessionStore[sessionKey]?.sessionId).toBe(rotatedSessionId);
+
+      expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(2);
+      const secondCallParams = runEmbeddedPiAgentMock.mock.calls[1]?.[0] as
+        | { sessionId?: string }
+        | undefined;
+      expect(secondCallParams?.sessionId).toBe(rotatedSessionId);
     });
   });
 
@@ -370,6 +527,18 @@ describe("runReplyAgent typing (heartbeat)", () => {
       await fs.mkdir(path.dirname(transcriptPath), { recursive: true });
       await fs.writeFile(transcriptPath, "ok", "utf-8");
 
+      const hookSpy = vi
+        .spyOn(internalHooks, "triggerInternalHook")
+        .mockImplementation(async (event) => {
+          expect(event.context).toMatchObject({
+            implicitReset: true,
+            resetReason: "role_ordering",
+            previousSessionEntry: expect.objectContaining({
+              sessionId,
+            }),
+          });
+          await expect(fs.access(transcriptPath)).resolves.toBeUndefined();
+        });
       runEmbeddedPiAgentMock.mockImplementationOnce(async () => ({
         payloads: [{ text: "Message ordering conflict - please try again.", isError: true }],
         meta: {
@@ -399,6 +568,7 @@ describe("runReplyAgent typing (heartbeat)", () => {
 
       const persisted = JSON.parse(await fs.readFile(storePath, "utf-8"));
       expect(persisted.main.sessionId).toBe(sessionStore.main.sessionId);
+      hookSpy.mockRestore();
     });
   });
 
@@ -416,6 +586,18 @@ describe("runReplyAgent typing (heartbeat)", () => {
       await fs.mkdir(path.dirname(transcriptPath), { recursive: true });
       await fs.writeFile(transcriptPath, "bad", "utf-8");
 
+      const hookSpy = vi
+        .spyOn(internalHooks, "triggerInternalHook")
+        .mockImplementation(async (event) => {
+          expect(event.context).toMatchObject({
+            implicitReset: true,
+            resetReason: "session_corruption",
+            previousSessionEntry: expect.objectContaining({
+              sessionId,
+            }),
+          });
+          await expect(fs.access(transcriptPath)).resolves.toBeUndefined();
+        });
       runEmbeddedPiAgentMock.mockImplementationOnce(async () => {
         throw new Error(
           "function call turn comes immediately after a user turn or after a function response turn",
@@ -438,6 +620,7 @@ describe("runReplyAgent typing (heartbeat)", () => {
 
       const persisted = JSON.parse(await fs.readFile(storePath, "utf-8"));
       expect(persisted.main).toBeUndefined();
+      hookSpy.mockRestore();
     });
   });
 

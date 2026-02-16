@@ -447,6 +447,56 @@ export const AgentModelSchema = z.union([
     })
     .strict(),
 ]);
+
+const DomainRouterDomainSchema = z
+  .object({
+    id: z.string(),
+    keywords: z.array(z.string()).optional(),
+    aliases: z.array(z.string()).optional(),
+  })
+  .strict();
+
+const DomainRouterPromotionSchema = z
+  .object({
+    clustering: z
+      .object({
+        enabled: z.boolean().optional(),
+        ngramMax: z.number().int().positive().optional(),
+        minClusterCount: z.number().int().positive().optional(),
+      })
+      .strict()
+      .optional(),
+    enabled: z.boolean().optional(),
+    threshold: z.number().int().positive().optional(),
+    minDistinctDays: z.number().int().positive().optional(),
+    minShare: z.number().min(0).max(1).optional(),
+    autoCreate: z.boolean().optional(),
+    cooldownHours: z.number().int().positive().optional(),
+  })
+  .strict()
+  .optional();
+
+const DomainRouterSchema = z
+  .object({
+    llmFallback: z
+      .object({
+        enabled: z.boolean().optional(),
+        mode: z.literal("miss_only").optional(),
+        timeoutMs: z.number().int().positive().optional(),
+        maxChars: z.number().int().positive().optional(),
+      })
+      .strict()
+      .optional(),
+    enabled: z.boolean().optional(),
+    defaultDomain: z.string().optional(),
+    catchAllDomain: z.string().optional(),
+    minHits: z.number().int().positive().optional(),
+    minConfidence: z.number().min(0).max(1).optional(),
+    domains: z.array(DomainRouterDomainSchema).optional(),
+    promotion: DomainRouterPromotionSchema,
+  })
+  .strict()
+  .optional();
 export const AgentEntrySchema = z
   .object({
     id: z.string(),
@@ -479,6 +529,7 @@ export const AgentEntrySchema = z
       })
       .strict()
       .optional(),
+    domainRouter: DomainRouterSchema,
     sandbox: AgentSandboxSchema,
     tools: AgentToolsSchema,
   })

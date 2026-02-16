@@ -1,3 +1,4 @@
+import type { MsgContext } from "../auto-reply/templating.js";
 import type { AgentCommandOpts } from "./agent/types.js";
 import {
   listAgentIds,
@@ -26,6 +27,9 @@ import { buildWorkspaceSkillSnapshot } from "../agents/skills.js";
 import { getSkillsSnapshotVersion } from "../agents/skills/refresh.js";
 import { resolveAgentTimeoutMs } from "../agents/timeout.js";
 import { ensureAgentWorkspace } from "../agents/workspace.js";
+import { isControlCommandMessage } from "../auto-reply/command-detection.js";
+import { dispatchInboundMessage } from "../auto-reply/dispatch.js";
+import { createReplyDispatcher } from "../auto-reply/reply/reply-dispatcher.js";
 import {
   formatThinkingLevels,
   formatXHighModelHint,
@@ -40,6 +44,7 @@ import { type CliDeps, createDefaultDeps } from "../cli/deps.js";
 import { loadConfig } from "../config/config.js";
 import {
   resolveAgentIdFromSessionKey,
+  resolveMainSessionKey,
   resolveSessionFilePath,
   type SessionEntry,
   updateSessionStore,
@@ -50,16 +55,107 @@ import {
   registerAgentRunContext,
 } from "../infra/agent-events.js";
 import { getRemoteSkillEligibility } from "../infra/skills-remote.js";
-import { normalizeAgentId } from "../routing/session-key.js";
+import { normalizeAgentId, normalizeMainKey } from "../routing/session-key.js";
 import { defaultRuntime, type RuntimeEnv } from "../runtime.js";
+import { resolveDomainRouterDecision } from "../sessions/domain-router.js";
 import { applyVerboseOverride } from "../sessions/level-overrides.js";
 import { applyModelOverrideToSessionEntry } from "../sessions/model-overrides.js";
 import { resolveSendPolicy } from "../sessions/send-policy.js";
-import { resolveMessageChannel } from "../utils/message-channel.js";
+import { INTERNAL_MESSAGE_CHANNEL, resolveMessageChannel } from "../utils/message-channel.js";
 import { deliverAgentCommandResult } from "./agent/delivery.js";
 import { resolveAgentRunContext } from "./agent/run-context.js";
 import { updateSessionStoreAfterAgentRun } from "./agent/session-store.js";
 import { resolveSession } from "./agent/session.js";
+
+async function runInlineControlCommand(params: {
+  cfg: ReturnType<typeof loadConfig>;
+  message: string;
+  runId: string;
+  sessionKey: string;
+  to?: string;
+}) {
+  const payloads: Array<{ text?: string; mediaUrl?: string; mediaUrls?: string[] }> = [];
+  const dispatcher = createReplyDispatcher({
+    deliver: async (payload, info) => {
+      if (info.kind !== "final") {
+        return;
+      }
+      payloads.push({
+        text: typeof payload.text === "string" ? payload.text : undefined,
+        mediaUrl: typeof payload.mediaUrl === "string" ? payload.mediaUrl : undefined,
+        mediaUrls: Array.isArray(payload.mediaUrls)
+          ? payload.mediaUrls.filter((value): value is string => typeof value === "string")
+          : undefined,
+      });
+    },
+  });
+
+  const message = params.message.trim();
+  const to = params.to?.trim() || "internal:agent";
+  const ctx: MsgContext = {
+    Body: message,
+    BodyForAgent: message,
+    BodyForCommands: message,
+    RawBody: message,
+    CommandBody: message,
+    SessionKey: params.sessionKey,
+    To: to,
+    From: "internal:operator",
+    Provider: INTERNAL_MESSAGE_CHANNEL,
+    Surface: INTERNAL_MESSAGE_CHANNEL,
+    OriginatingChannel: INTERNAL_MESSAGE_CHANNEL,
+    OriginatingTo: to,
+    ChatType: "direct",
+    CommandAuthorized: true,
+    MessageSid: params.runId,
+  };
+
+  await dispatchInboundMessage({
+    ctx,
+    cfg: params.cfg,
+    dispatcher,
+    replyOptions: {
+      runId: params.runId,
+    },
+  });
+
+  return {
+    payloads,
+    meta: {
+      durationMs: 0,
+      agentMeta: {
+        sessionId: params.runId,
+        provider: "internal",
+        model: "command",
+      },
+    },
+  };
+}
+
+function resolveControlCommandSessionKey(params: {
+  cfg: ReturnType<typeof loadConfig>;
+  sessionKey?: string;
+  explicitSessionKey?: string;
+  sessionId?: string;
+}): string | undefined {
+  const direct = params.sessionKey?.trim() || params.explicitSessionKey?.trim();
+  if (direct) {
+    return direct;
+  }
+  const sessionId = params.sessionId?.trim();
+  if (!sessionId) {
+    return undefined;
+  }
+  const lowered = sessionId.toLowerCase();
+  if (sessionId.startsWith("agent:") || lowered === "global") {
+    return lowered === "global" ? "global" : sessionId;
+  }
+  const mainAlias = normalizeMainKey(params.cfg.session?.mainKey);
+  if (lowered === "main" || lowered === mainAlias.toLowerCase()) {
+    return resolveMainSessionKey(params.cfg);
+  }
+  return undefined;
+}
 
 export async function agentCommand(
   opts: AgentCommandOpts,
@@ -75,6 +171,7 @@ export async function agentCommand(
   }
 
   const cfg = loadConfig();
+  const isControlMessage = (opts.images?.length ?? 0) === 0 && isControlCommandMessage(body, cfg);
   const agentIdOverrideRaw = opts.agentId?.trim();
   const agentIdOverride = agentIdOverrideRaw ? normalizeAgentId(agentIdOverrideRaw) : undefined;
   if (agentIdOverride) {
@@ -136,13 +233,29 @@ export async function agentCommand(
     overrideSeconds: timeoutSecondsRaw,
   });
 
-  const sessionResolution = resolveSession({
+  let sessionResolution = resolveSession({
     cfg,
     to: opts.to,
     sessionId: opts.sessionId,
     sessionKey: opts.sessionKey,
     agentId: agentIdOverride,
   });
+  if (!isControlMessage && !opts.sessionId && sessionResolution.sessionKey) {
+    const routed = await resolveDomainRouterDecision({
+      cfg,
+      agentId: resolveAgentIdFromSessionKey(sessionResolution.sessionKey),
+      sessionKey: sessionResolution.sessionKey,
+      message: body,
+      lane: opts.lane,
+    });
+    if (routed && routed.sessionKey !== sessionResolution.sessionKey) {
+      sessionResolution = resolveSession({
+        cfg,
+        sessionKey: routed.sessionKey,
+        agentId: agentIdOverride,
+      });
+    }
+  }
 
   const {
     sessionId,
@@ -156,6 +269,14 @@ export async function agentCommand(
   } = sessionResolution;
   let sessionEntry = resolvedSessionEntry;
   const runId = opts.runId?.trim() || sessionId;
+  const inlineControlSessionKey = isControlMessage
+    ? resolveControlCommandSessionKey({
+        cfg,
+        sessionKey,
+        explicitSessionKey: opts.sessionKey,
+        sessionId: opts.sessionId ?? sessionId,
+      })
+    : undefined;
 
   try {
     if (opts.deliver === true) {
@@ -179,10 +300,29 @@ export async function agentCommand(
     const resolvedVerboseLevel =
       verboseOverride ?? persistedVerbose ?? (agentCfg?.verboseDefault as VerboseLevel | undefined);
 
-    if (sessionKey) {
+    if (inlineControlSessionKey || sessionKey) {
       registerAgentRunContext(runId, {
-        sessionKey,
+        sessionKey: inlineControlSessionKey ?? sessionKey ?? "",
         verboseLevel: resolvedVerboseLevel,
+      });
+    }
+
+    if (isControlMessage && inlineControlSessionKey) {
+      const inline = await runInlineControlCommand({
+        cfg,
+        message: body,
+        runId,
+        sessionKey: inlineControlSessionKey,
+        to: opts.replyTo ?? opts.to,
+      });
+      return await deliverAgentCommandResult({
+        cfg,
+        deps,
+        runtime,
+        opts,
+        sessionEntry,
+        result: inline,
+        payloads: inline.payloads,
       });
     }
 
@@ -394,6 +534,7 @@ export async function agentCommand(
             return runCliAgent({
               sessionId,
               sessionKey,
+              spawnedBy,
               agentId: sessionAgentId,
               sessionFile,
               workspaceDir,
@@ -502,6 +643,7 @@ export async function agentCommand(
         cfg,
         contextTokensOverride: agentCfg?.contextTokens,
         sessionId,
+        sessionFile,
         sessionKey,
         storePath,
         sessionStore,

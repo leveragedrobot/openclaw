@@ -8,6 +8,7 @@ import { setRegistry } from "./server.agent.gateway-server-agent.mocks.js";
 import {
   agentCommand,
   connectOk,
+  getReplyFromConfig,
   installGatewayTestHooks,
   rpcReq,
   startServerWithClient,
@@ -194,6 +195,141 @@ describe("gateway server agent", () => {
     expectChannels(call, "webchat");
     expect(call.deliver).toBe(false);
     expect(call.to).toBeUndefined();
+  });
+
+  test("agent routes main session traffic into a configured domain session", async () => {
+    setRegistry(defaultRegistry);
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
+    testState.sessionStorePath = path.join(dir, "sessions.json");
+    testState.agentConfig = {
+      domainRouter: {
+        enabled: true,
+        defaultDomain: "general",
+        domains: [{ id: "work", keywords: ["project", "meeting"] }],
+      },
+    };
+    await writeSessionStore({
+      entries: {
+        main: {
+          sessionId: "sess-main",
+          updatedAt: Date.now(),
+        },
+      },
+    });
+
+    const res = await rpcReq(ws, "agent", {
+      message: "project timeline and meeting prep",
+      sessionKey: "main",
+      idempotencyKey: "idem-agent-domain-route",
+    });
+    expect(res.ok).toBe(true);
+
+    const spy = vi.mocked(agentCommand);
+    const call = spy.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(call.sessionKey).toBe("agent:main:domain:work");
+    expect(typeof call.sessionId).toBe("string");
+
+    const persisted = JSON.parse(await fs.readFile(testState.sessionStorePath, "utf-8")) as Record<
+      string,
+      unknown
+    >;
+    expect(persisted["agent:main:domain:work"]).toBeTruthy();
+    testState.agentConfig = undefined;
+  });
+
+  test("agent routes unmatched main-session traffic into catch-all domain", async () => {
+    setRegistry(defaultRegistry);
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
+    testState.sessionStorePath = path.join(dir, "sessions.json");
+    testState.agentConfig = {
+      domainRouter: {
+        enabled: true,
+        defaultDomain: "general",
+        domains: [{ id: "work", keywords: ["project", "meeting"] }],
+      },
+    };
+
+    const res = await rpcReq(ws, "agent", {
+      message: "i need gardening tips for herbs",
+      sessionKey: "main",
+      idempotencyKey: "idem-agent-domain-catch-all",
+    });
+    expect(res.ok).toBe(true);
+
+    const spy = vi.mocked(agentCommand);
+    const call = spy.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(call.sessionKey).toBe("agent:main:domain:general");
+    testState.agentConfig = undefined;
+  });
+
+  test("agent handles slash commands inline without domain rerouting", async () => {
+    setRegistry(defaultRegistry);
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
+    testState.sessionStorePath = path.join(dir, "sessions.json");
+    testState.agentConfig = {
+      domainRouter: {
+        enabled: true,
+        defaultDomain: "general",
+        domains: [{ id: "work", keywords: ["project", "meeting"] }],
+      },
+    };
+    await writeSessionStore({
+      entries: {
+        main: {
+          sessionId: "sess-main-slash",
+          updatedAt: Date.now(),
+        },
+      },
+    });
+
+    const agentSpy = vi.mocked(agentCommand);
+    const callsBefore = agentSpy.mock.calls.length;
+    const replySpy = vi.mocked(getReplyFromConfig);
+    const replyCallsBefore = replySpy.mock.calls.length;
+    const res = await rpcReq(ws, "agent", {
+      message: "/domain list",
+      sessionKey: "main",
+      idempotencyKey: "idem-agent-domain-list",
+    });
+    expect(res.ok).toBe(true);
+    expect(agentSpy.mock.calls.length).toBe(callsBefore);
+    expect(replySpy.mock.calls.length).toBeGreaterThan(replyCallsBefore);
+
+    const persisted = JSON.parse(await fs.readFile(testState.sessionStorePath, "utf-8")) as Record<
+      string,
+      unknown
+    >;
+    expect(persisted["agent:main:domain:work"]).toBeUndefined();
+    expect(persisted["agent:main:domain:general"]).toBeUndefined();
+    testState.agentConfig = undefined;
+  });
+
+  test("agent handles slash commands inline for --session-id main alias", async () => {
+    setRegistry(defaultRegistry);
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
+    testState.sessionStorePath = path.join(dir, "sessions.json");
+    testState.agentConfig = {
+      domainRouter: {
+        enabled: true,
+        defaultDomain: "general",
+        domains: [{ id: "work", keywords: ["project", "meeting"] }],
+      },
+    };
+
+    const agentSpy = vi.mocked(agentCommand);
+    const callsBefore = agentSpy.mock.calls.length;
+    const replySpy = vi.mocked(getReplyFromConfig);
+    const replyCallsBefore = replySpy.mock.calls.length;
+    const res = await rpcReq(ws, "agent", {
+      message: "/domain list",
+      sessionId: "main",
+      idempotencyKey: "idem-agent-domain-list-main-alias",
+    });
+    expect(res.ok).toBe(true);
+    expect(agentSpy.mock.calls.length).toBe(callsBefore);
+    expect(replySpy.mock.calls.length).toBeGreaterThan(replyCallsBefore);
+
+    testState.agentConfig = undefined;
   });
 
   test("agent derives sessionKey from agentId", async () => {
