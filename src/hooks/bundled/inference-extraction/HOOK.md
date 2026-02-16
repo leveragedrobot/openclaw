@@ -7,7 +7,7 @@ metadata:
     "openclaw":
       {
         "emoji": "\uD83E\uDDE0",
-        "events": ["command:new", "command:reset"],
+        "events": ["command:new", "command:reset", "session:after_compaction"],
         "requires": { "config": ["workspace.dir"] },
         "install": [{ "id": "bundled", "kind": "bundled", "label": "Bundled with OpenClaw" }],
       },
@@ -16,11 +16,11 @@ metadata:
 
 # Inference Extraction Hook
 
-Extracts connective inferences (behavioral patterns, decision-making tendencies, persuasion frames) from session conversations when you issue `/new` or `/reset`.
+Extracts connective inferences (behavioral patterns, decision-making tendencies, persuasion frames) from session conversations when you issue `/new` or `/reset`, and after session compaction completes.
 
 ## What It Does
 
-When you reset a session:
+When you reset a session or complete a compaction:
 
 1. **Reads the session transcript** - Loads user/assistant messages from the ending session
 2. **Checks minimum turns** - Skips trivial sessions below a configurable threshold (default: 5 messages)

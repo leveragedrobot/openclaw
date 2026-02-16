@@ -22,7 +22,7 @@ openclaw hooks enable session-memory
 
 Extracts connective inferences (behavioral patterns, decision-making tendencies) from session conversations.
 
-**Events**: `command:new`, `command:reset`
+**Events**: `command:new`, `command:reset`, `session:after_compaction`
 **What it does**: Analyzes session transcript via LLM, extracts structured behavioral inferences, writes as individual markdown notes.
 **Output**: `<workspace>/memory/inferences/<domain>-<date>-<hash>.md`
 
@@ -181,6 +181,7 @@ Currently supported events:
 - **command**: All command events
 - **command:new**: `/new` command specifically
 - **command:reset**: `/reset` command
+- **session:after_compaction**: Session compaction completed
 - **command:stop**: `/stop` command
 - **agent:bootstrap**: Before workspace bootstrap files are injected
 - **gateway:startup**: Gateway startup (after channels start)

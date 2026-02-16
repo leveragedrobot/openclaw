@@ -747,6 +747,71 @@ describe("inference-extraction hook", () => {
       await handler(event);
     });
 
+    it("handles session after_compaction event", async () => {
+      const tempDir = await makeTempWorkspace("openclaw-inference-after-compaction-");
+      const sessionsDir = path.join(tempDir, "sessions");
+      await fs.mkdir(sessionsDir, { recursive: true });
+
+      const sessionFile = await writeWorkspaceFile({
+        dir: sessionsDir,
+        name: "after-compaction.jsonl",
+        content: createMockSessionContent([
+          { role: "user", content: "msg1" },
+          { role: "assistant", content: "msg2" },
+          { role: "user", content: "msg3" },
+          { role: "assistant", content: "msg4" },
+          { role: "user", content: "msg5" },
+          { role: "assistant", content: "msg6" },
+        ]),
+      });
+
+      vi.stubEnv("OPENCLAW_TEST_FAST", "0");
+      vi.stubEnv("VITEST", "");
+      vi.stubEnv("NODE_ENV", "production");
+      vi.mocked(runEmbeddedPiAgent).mockResolvedValueOnce({
+        payloads: [
+          {
+            text: '[{"domain":"workflow","insight":"Compaction extraction works.","confidence":"high"}]',
+          },
+        ],
+      } as Awaited<ReturnType<typeof runEmbeddedPiAgent>>);
+
+      const cfg: OpenClawConfig = {
+        agents: { defaults: { workspace: tempDir } },
+        hooks: {
+          internal: {
+            entries: {
+              "inference-extraction": {
+                minTurns: 1,
+                messages: 50,
+              },
+            },
+          },
+        },
+      };
+
+      const event = createHookEvent("session", "after_compaction", "agent:main:domain:coding", {
+        cfg,
+        sessionEntry: {
+          sessionId: "after-compaction",
+          sessionFile,
+        },
+      });
+
+      await handler(event);
+
+      const globalDigest = await fs.readFile(
+        path.join(tempDir, "memory", DEFAULT_INFERENCE_DIGEST_FILENAME),
+        "utf-8",
+      );
+      const domainDigest = await fs.readFile(
+        path.join(tempDir, "memory", "domains", "coding", DEFAULT_INFERENCE_DIGEST_FILENAME),
+        "utf-8",
+      );
+      expect(globalDigest).toContain("Compaction extraction works.");
+      expect(domainDigest).toContain("Compaction extraction works.");
+    });
+
     it("queues background consolidation after extraction", async () => {
       const tempDir = await makeTempWorkspace("openclaw-inference-");
       const sessionsDir = path.join(tempDir, "sessions");

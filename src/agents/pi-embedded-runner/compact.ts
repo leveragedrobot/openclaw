@@ -13,6 +13,7 @@ import type { ExecElevatedDefaults } from "../bash-tools.js";
 import type { EmbeddedPiCompactResult } from "./types.js";
 import { resolveHeartbeatPrompt } from "../../auto-reply/heartbeat.js";
 import { resolveChannelCapabilities } from "../../config/channel-capabilities.js";
+import { createInternalHookEvent, triggerInternalHook } from "../../hooks/internal-hooks.js";
 import { getMachineDisplayName } from "../../infra/machine-name.js";
 import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
 import { type enqueueCommand, enqueueCommandInLane } from "../../process/command-queue.js";
@@ -669,6 +670,38 @@ export async function compactEmbeddedPiSessionDirect(
             .catch((hookErr) => {
               log.warn(`after_compaction hook failed: ${hookErr}`);
             });
+        }
+
+        // Trigger internal session hook for built-in hook handlers (for example
+        // inference-extraction) when compaction finishes.
+        if (params.sessionKey) {
+          const hookEvent = createInternalHookEvent(
+            "session",
+            "after_compaction",
+            params.sessionKey,
+            {
+              cfg: params.config,
+              sessionEntry: {
+                sessionId: params.sessionId,
+                sessionFile: params.sessionFile,
+                spawnedBy: params.spawnedBy ?? undefined,
+                groupId: params.groupId ?? undefined,
+                groupChannel: params.groupChannel ?? undefined,
+                space: params.groupSpace ?? undefined,
+                updatedAt: Date.now(),
+              },
+              compaction: {
+                trigger,
+                compacted: true,
+                tokensBefore: result.tokensBefore,
+                tokensAfter,
+                compactedCount: limited.length - session.messages.length,
+              },
+            },
+          );
+          void triggerInternalHook(hookEvent).catch((hookErr) => {
+            log.warn(`session after_compaction hook failed: ${String(hookErr)}`);
+          });
         }
 
         const postMetrics = diagEnabled ? summarizeCompactionMessages(session.messages) : undefined;

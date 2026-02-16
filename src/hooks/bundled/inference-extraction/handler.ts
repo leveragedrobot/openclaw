@@ -424,10 +424,13 @@ function enqueueInferenceConsolidation(params: {
 }
 
 /**
- * Main handler: extract connective inferences from session on /new or /reset.
+ * Main handler: extract connective inferences from session lifecycle events.
  */
 const extractInferences: HookHandler = async (event) => {
-  if (event.type !== "command" || (event.action !== "new" && event.action !== "reset")) {
+  const isResetOrNew =
+    event.type === "command" && (event.action === "new" || event.action === "reset");
+  const isAfterCompaction = event.type === "session" && event.action === "after_compaction";
+  if (!isResetOrNew && !isAfterCompaction) {
     return;
   }
 
@@ -466,10 +469,13 @@ const extractInferences: HookHandler = async (event) => {
         : undefined;
     const consolidation = resolveConsolidationSettings(hookConfig);
 
-    // Get session file from previous session entry (before reset)
-    const contextSessionEntry = (context.previousSessionEntry ||
-      context.sessionEntry ||
-      {}) as Record<string, unknown>;
+    // Prefer previousSessionEntry for reset/new flows (the ending session), and
+    // sessionEntry for compaction flows.
+    const contextSessionEntry = (
+      isAfterCompaction
+        ? context.sessionEntry
+        : context.previousSessionEntry || context.sessionEntry || {}
+    ) as Record<string, unknown>;
     let sessionEntry = resolveSessionEntryFromStore({
       cfg,
       sessionKey: event.sessionKey,
