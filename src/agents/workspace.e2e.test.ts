@@ -6,11 +6,15 @@ import {
   DEFAULT_AGENTS_FILENAME,
   DEFAULT_BOOTSTRAP_FILENAME,
   DEFAULT_IDENTITY_FILENAME,
+  DEFAULT_INFERENCE_DOMAIN_DIGEST_FILENAME,
+  DEFAULT_INFERENCE_DIGEST_FILENAME,
   DEFAULT_MEMORY_ALT_FILENAME,
   DEFAULT_MEMORY_FILENAME,
+  DEFAULT_SOUL_FILENAME,
   DEFAULT_TOOLS_FILENAME,
   DEFAULT_USER_FILENAME,
   ensureAgentWorkspace,
+  filterBootstrapFilesForSession,
   loadWorkspaceBootstrapFiles,
   resolveDefaultAgentWorkspaceDir,
 } from "./workspace.js";
@@ -140,5 +144,48 @@ describe("loadWorkspaceBootstrapFiles", () => {
     );
 
     expect(memoryEntries).toHaveLength(0);
+  });
+
+  it("includes memory/INFERENCES.md when present", async () => {
+    const tempDir = await makeTempWorkspace("openclaw-workspace-");
+    await fs.mkdir(path.join(tempDir, "memory"), { recursive: true });
+    await fs.writeFile(path.join(tempDir, "memory", DEFAULT_INFERENCE_DIGEST_FILENAME), "digest");
+
+    const files = await loadWorkspaceBootstrapFiles(tempDir);
+    const digestEntries = files.filter((file) => file.name === DEFAULT_INFERENCE_DIGEST_FILENAME);
+
+    expect(digestEntries).toHaveLength(1);
+    expect(digestEntries[0]?.missing).toBe(false);
+    expect(digestEntries[0]?.content).toBe("digest");
+  });
+});
+
+describe("filterBootstrapFilesForSession", () => {
+  it("keeps inference digest for subagent sessions", () => {
+    const files = [
+      { name: DEFAULT_AGENTS_FILENAME, path: "/tmp/AGENTS.md", content: "agents", missing: false },
+      { name: DEFAULT_TOOLS_FILENAME, path: "/tmp/TOOLS.md", content: "tools", missing: false },
+      { name: DEFAULT_SOUL_FILENAME, path: "/tmp/SOUL.md", content: "soul", missing: false },
+      {
+        name: DEFAULT_INFERENCE_DIGEST_FILENAME,
+        path: "/tmp/memory/INFERENCES.md",
+        content: "digest",
+        missing: false,
+      },
+      {
+        name: DEFAULT_INFERENCE_DOMAIN_DIGEST_FILENAME,
+        path: "/tmp/memory/domains/work/INFERENCES.md",
+        content: "domain digest",
+        missing: false,
+      },
+    ];
+
+    const filtered = filterBootstrapFilesForSession(files, "agent:main:subagent:coding");
+    expect(filtered.map((file) => file.name)).toEqual([
+      DEFAULT_AGENTS_FILENAME,
+      DEFAULT_TOOLS_FILENAME,
+      DEFAULT_INFERENCE_DIGEST_FILENAME,
+      DEFAULT_INFERENCE_DOMAIN_DIGEST_FILENAME,
+    ]);
   });
 });

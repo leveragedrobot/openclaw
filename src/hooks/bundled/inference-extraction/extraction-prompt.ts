@@ -48,5 +48,58 @@ Example output:
 CONVERSATION:
 `;
 
+function withDomainFocus(focus: string): string {
+  return DEFAULT_EXTRACTION_PROMPT.replace("CONVERSATION:\n", `${focus}\n\nCONVERSATION:\n`);
+}
+
+const BUILTIN_DOMAIN_PROMPTS: Record<string, string> = {
+  coding: withDomainFocus(`Additional focus for coding domain:
+- Architectural preferences (modularity, abstraction level, coupling tolerance)
+- Debugging workflow (hypothesis-first vs trial-and-error, log usage, test-first behavior)
+- Reliability tradeoffs (speed vs correctness, refactor appetite, risk posture in production)
+- Stack and tooling opinions that influence implementation strategy
+- Collaboration style in code reviews and technical disagreement handling
+`),
+  trading: withDomainFocus(`Additional focus for trading domain:
+- Risk tolerance patterns (drawdown comfort, sizing discipline, stop-loss behavior)
+- Decision timing patterns (patience vs impulsivity, reaction to volatility/news)
+- Bias signatures (revenge trading, overconfidence after wins, loss aversion)
+- Evidence hierarchy (which signals and data sources are trusted most)
+- Process discipline (journal quality, plan adherence, deviation triggers)
+`),
+  research: withDomainFocus(`Additional focus for research domain:
+- Hypothesis formation quality and revision behavior
+- Source trust calibration and evidence standards
+- Depth vs breadth tendency in exploration
+- Synthesis style across multiple sources
+- Uncertainty handling and confidence framing
+`),
+  work: withDomainFocus(`Additional focus for work domain:
+- Prioritization and planning habits
+- Task handoff and execution cadence
+- Stakeholder communication patterns
+- Decision ownership and escalation behavior
+- Follow-through reliability and process improvements
+`),
+};
+
+function normalizeDomainKey(domain: string | undefined | null): string | undefined {
+  const trimmed = (domain ?? "").trim().toLowerCase();
+  if (!trimmed) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function resolveBuiltInExtractionPromptForDomain(
+  domain: string | undefined | null,
+): string | undefined {
+  const normalized = normalizeDomainKey(domain);
+  if (!normalized) {
+    return undefined;
+  }
+  return BUILTIN_DOMAIN_PROMPTS[normalized];
+}
+
 export const DEFAULT_MIN_TURNS = 5;
 export const DEFAULT_MESSAGE_COUNT = 30;

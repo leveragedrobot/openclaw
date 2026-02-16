@@ -56,12 +56,19 @@ over directness. This pattern is strongest in group contexts.
 
 ## Configuration
 
-| Option      | Type    | Default     | Description                             |
-| ----------- | ------- | ----------- | --------------------------------------- |
-| `enabled`   | boolean | `true`      | Enable/disable extraction               |
-| `minTurns`  | number  | `5`         | Minimum messages before extraction runs |
-| `messages`  | number  | `30`        | Number of recent messages to analyze    |
-| `domainTag` | string  | `undefined` | Optional domain prefix for filenames    |
+| Option                    | Type    | Default     | Description                                             |
+| ------------------------- | ------- | ----------- | ------------------------------------------------------- |
+| `enabled`                 | boolean | `true`      | Enable/disable extraction                               |
+| `minTurns`                | number  | `5`         | Minimum messages before extraction runs                 |
+| `messages`                | number  | `30`        | Number of recent messages to analyze                    |
+| `domainTag`               | string  | `undefined` | Optional domain prefix for filenames                    |
+| `extractionPrompt`        | string  | built-in    | Global prompt override used when no domain prompt match |
+| `domainPrompts.<domain>`  | string  | built-in    | Per-domain prompt override (for example `coding`)       |
+| `consolidation.enabled`   | boolean | `true`      | Run background inference consolidation after extraction |
+| `consolidation.threshold` | number  | `20`        | Minimum inference file count before consolidation runs  |
+
+Prompt precedence:
+`domainPrompts[domain]` -> `extractionPrompt` -> built-in domain profile -> default prompt.
 
 Example configuration:
 
@@ -74,7 +81,10 @@ Example configuration:
           "enabled": true,
           "minTurns": 10,
           "messages": 50,
-          "domainTag": "trading"
+          "domainTag": "trading",
+          "domainPrompts": {
+            "trading": "Focus on risk discipline and decision bias patterns."
+          }
         }
       }
     }

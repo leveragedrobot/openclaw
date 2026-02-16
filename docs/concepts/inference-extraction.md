@@ -54,13 +54,20 @@ Configure via `hooks.internal.entries.inference-extraction` in your `openclaw.js
           minTurns: 5, // minimum messages before extraction
           messages: 30, // recent messages to analyze
           domainTag: "work", // optional filename prefix
-          extractionPrompt: "...", // override the built-in extraction prompt
+          extractionPrompt: "...", // optional global prompt override
+          domainPrompts: {
+            coding: "...", // optional per-domain prompt override
+            trading: "...",
+          },
         },
       },
     },
   },
 }
 ```
+
+Prompt precedence:
+`domainPrompts[domain]` -> `extractionPrompt` -> built-in domain profile -> default prompt.
 
 ## Consolidation
 

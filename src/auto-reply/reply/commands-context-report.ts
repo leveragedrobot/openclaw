@@ -64,6 +64,7 @@ async function resolveContextReport(
     config: params.cfg,
     sessionKey: params.sessionKey,
     sessionId: params.sessionEntry?.sessionId,
+    spawnedBy: params.sessionEntry?.spawnedBy,
   });
   const skillsSnapshot = (() => {
     try {

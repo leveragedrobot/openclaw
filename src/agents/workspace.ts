@@ -29,6 +29,8 @@ export const DEFAULT_HEARTBEAT_FILENAME = "HEARTBEAT.md";
 export const DEFAULT_BOOTSTRAP_FILENAME = "BOOTSTRAP.md";
 export const DEFAULT_MEMORY_FILENAME = "MEMORY.md";
 export const DEFAULT_MEMORY_ALT_FILENAME = "memory.md";
+export const DEFAULT_INFERENCE_DIGEST_FILENAME = "INFERENCES.md";
+export const DEFAULT_INFERENCE_DOMAIN_DIGEST_FILENAME = "INFERENCES_DOMAIN.md";
 const WORKSPACE_STATE_DIRNAME = ".openclaw";
 const WORKSPACE_STATE_FILENAME = "workspace-state.json";
 const WORKSPACE_STATE_VERSION = 1;
@@ -87,7 +89,9 @@ export type WorkspaceBootstrapFileName =
   | typeof DEFAULT_HEARTBEAT_FILENAME
   | typeof DEFAULT_BOOTSTRAP_FILENAME
   | typeof DEFAULT_MEMORY_FILENAME
-  | typeof DEFAULT_MEMORY_ALT_FILENAME;
+  | typeof DEFAULT_MEMORY_ALT_FILENAME
+  | typeof DEFAULT_INFERENCE_DIGEST_FILENAME
+  | typeof DEFAULT_INFERENCE_DOMAIN_DIGEST_FILENAME;
 
 export type WorkspaceBootstrapFile = {
   name: WorkspaceBootstrapFileName;
@@ -113,6 +117,8 @@ const VALID_BOOTSTRAP_NAMES: ReadonlySet<string> = new Set([
   DEFAULT_BOOTSTRAP_FILENAME,
   DEFAULT_MEMORY_FILENAME,
   DEFAULT_MEMORY_ALT_FILENAME,
+  DEFAULT_INFERENCE_DIGEST_FILENAME,
+  DEFAULT_INFERENCE_DOMAIN_DIGEST_FILENAME,
 ]);
 
 async function writeFileIfMissing(filePath: string, content: string): Promise<boolean> {
@@ -363,16 +369,25 @@ export async function ensureAgentWorkspace(params?: {
 async function resolveMemoryBootstrapEntries(
   resolvedDir: string,
 ): Promise<Array<{ name: WorkspaceBootstrapFileName; filePath: string }>> {
-  const candidates: WorkspaceBootstrapFileName[] = [
-    DEFAULT_MEMORY_FILENAME,
-    DEFAULT_MEMORY_ALT_FILENAME,
+  const candidates: Array<{ name: WorkspaceBootstrapFileName; filePath: string }> = [
+    {
+      name: DEFAULT_MEMORY_FILENAME,
+      filePath: path.join(resolvedDir, DEFAULT_MEMORY_FILENAME),
+    },
+    {
+      name: DEFAULT_MEMORY_ALT_FILENAME,
+      filePath: path.join(resolvedDir, DEFAULT_MEMORY_ALT_FILENAME),
+    },
+    {
+      name: DEFAULT_INFERENCE_DIGEST_FILENAME,
+      filePath: path.join(resolvedDir, "memory", DEFAULT_INFERENCE_DIGEST_FILENAME),
+    },
   ];
   const entries: Array<{ name: WorkspaceBootstrapFileName; filePath: string }> = [];
-  for (const name of candidates) {
-    const filePath = path.join(resolvedDir, name);
+  for (const candidate of candidates) {
     try {
-      await fs.access(filePath);
-      entries.push({ name, filePath });
+      await fs.access(candidate.filePath);
+      entries.push(candidate);
     } catch {
       // optional
     }
@@ -453,7 +468,12 @@ export async function loadWorkspaceBootstrapFiles(dir: string): Promise<Workspac
   return result;
 }
 
-const SUBAGENT_BOOTSTRAP_ALLOWLIST = new Set([DEFAULT_AGENTS_FILENAME, DEFAULT_TOOLS_FILENAME]);
+const SUBAGENT_BOOTSTRAP_ALLOWLIST = new Set([
+  DEFAULT_AGENTS_FILENAME,
+  DEFAULT_TOOLS_FILENAME,
+  DEFAULT_INFERENCE_DIGEST_FILENAME,
+  DEFAULT_INFERENCE_DOMAIN_DIGEST_FILENAME,
+]);
 
 export function filterBootstrapFilesForSession(
   files: WorkspaceBootstrapFile[],

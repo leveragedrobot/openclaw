@@ -35,6 +35,7 @@ const log = createSubsystemLogger("agent/claude-cli");
 export async function runCliAgent(params: {
   sessionId: string;
   sessionKey?: string;
+  spawnedBy?: string | null;
   agentId?: string;
   sessionFile: string;
   workspaceDir: string;
@@ -91,6 +92,7 @@ export async function runCliAgent(params: {
     config: params.config,
     sessionKey: params.sessionKey,
     sessionId: params.sessionId,
+    spawnedBy: params.spawnedBy ?? undefined,
     warn: makeBootstrapWarn({ sessionLabel, warn: (message) => log.warn(message) }),
   });
   const { defaultAgentId, sessionAgentId } = resolveSessionAgentIds({

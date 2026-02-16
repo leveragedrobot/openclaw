@@ -16,7 +16,16 @@ import {
 } from "../../../agents/agent-scope.js";
 import { runEmbeddedPiAgent } from "../../../agents/pi-embedded.js";
 import { createSubsystemLogger } from "../../../logging/subsystem.js";
-import { parseInferences, writeInferenceFiles } from "./handler.js";
+import {
+  DEFAULT_GLOBAL_INFERENCE_DIGEST_MAX_ENTRIES,
+  isGlobalInferencesDir,
+} from "../../../sessions/inference-scope.js";
+import {
+  parseInferences,
+  writeInferenceFiles,
+  rebuildInferenceDigest,
+  DEFAULT_INFERENCE_DIGEST_FILENAME,
+} from "./inference-utils.js";
 
 const log = createSubsystemLogger("hooks/inference-consolidation");
 
@@ -160,6 +169,17 @@ export async function consolidateInferences(params: {
       inferences: consolidated,
       outputDir: params.inferencesDir,
       timestamp: new Date(),
+    });
+    const digestPath = path.join(
+      path.dirname(params.inferencesDir),
+      DEFAULT_INFERENCE_DIGEST_FILENAME,
+    );
+    await rebuildInferenceDigest({
+      inferencesDir: params.inferencesDir,
+      digestFilePath: digestPath,
+      maxEntries: isGlobalInferencesDir(params.inferencesDir)
+        ? DEFAULT_GLOBAL_INFERENCE_DIGEST_MAX_ENTRIES
+        : undefined,
     });
 
     log.info(`Consolidated ${files.length} inferences into ${consolidated.length}`);

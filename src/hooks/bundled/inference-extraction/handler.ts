@@ -5,7 +5,6 @@
  * persuasion frames) from session conversations on /new or /reset.
  */
 
-import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -18,24 +17,40 @@ import {
 } from "../../../agents/agent-scope.js";
 import { runEmbeddedPiAgent } from "../../../agents/pi-embedded.js";
 import { resolveStateDir } from "../../../config/paths.js";
+import {
+  resolveSessionTranscriptPath,
+  resolveSessionTranscriptsDirForAgent,
+} from "../../../config/sessions.js";
 import { createSubsystemLogger } from "../../../logging/subsystem.js";
 import { resolveAgentIdFromSessionKey } from "../../../routing/session-key.js";
+import {
+  DEFAULT_GLOBAL_INFERENCE_DIGEST_MAX_ENTRIES,
+  resolveInferenceDomainScope,
+  resolveGlobalInferenceDigestPath,
+  resolveGlobalInferencesDir,
+  resolveDomainInferenceDigestPath,
+  resolveDomainInferencesDir,
+} from "../../../sessions/inference-scope.js";
 import { hasInterSessionUserProvenance } from "../../../sessions/input-provenance.js";
 import { resolveHookConfig } from "../../config.js";
+import { consolidateInferences, DEFAULT_CONSOLIDATION_THRESHOLD } from "./consolidation.js";
 import {
   DEFAULT_EXTRACTION_PROMPT,
   DEFAULT_MIN_TURNS,
   DEFAULT_MESSAGE_COUNT,
+  resolveBuiltInExtractionPromptForDomain,
 } from "./extraction-prompt.js";
+import {
+  parseInferences,
+  writeInferenceFiles,
+  rebuildInferenceDigest,
+  DEFAULT_INFERENCE_DIGEST_FILENAME,
+  formatInferenceMarkdown,
+  type Inference,
+} from "./inference-utils.js";
 
 const log = createSubsystemLogger("hooks/inference-extraction");
-
-export type Inference = {
-  domain: string;
-  insight: string;
-  confidence: string;
-  supersedes?: string;
-};
+const consolidationInFlight = new Set<string>();
 
 /**
  * Read and parse session messages from a JSONL transcript file.
@@ -79,58 +94,50 @@ async function getSessionMessages(
   }
 }
 
-/**
- * Parse LLM response into structured inferences.
- */
-export function parseInferences(text: string): Inference[] {
-  // Try to extract JSON array from the response
-  const jsonMatch = text.match(/\[[\s\S]*\]/);
-  if (!jsonMatch) {
-    return [];
+async function resolveSessionFileForExtraction(params: {
+  sessionEntry: Record<string, unknown>;
+  sessionKey: string;
+}): Promise<string | undefined> {
+  const sessionFileRaw = params.sessionEntry.sessionFile;
+  if (typeof sessionFileRaw === "string" && sessionFileRaw.trim()) {
+    return sessionFileRaw.trim();
   }
 
+  const sessionIdRaw = params.sessionEntry.sessionId;
+  const sessionId = typeof sessionIdRaw === "string" ? sessionIdRaw.trim() : "";
+  if (!sessionId) {
+    return undefined;
+  }
+
+  const agentId = resolveAgentIdFromSessionKey(params.sessionKey);
+  const canonicalTranscript = resolveSessionTranscriptPath(sessionId, agentId);
   try {
-    const parsed = JSON.parse(jsonMatch[0]);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed.filter(
-      (item: unknown): item is Inference =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof (item as Inference).domain === "string" &&
-        typeof (item as Inference).insight === "string" &&
-        typeof (item as Inference).confidence === "string",
-    );
+    await fs.access(canonicalTranscript);
+    return canonicalTranscript;
   } catch {
-    return [];
-  }
-}
-
-/**
- * Format an inference as a markdown note.
- */
-export function formatInferenceMarkdown(inference: Inference, timestamp: Date): string {
-  const dateStr = timestamp.toISOString().split("T")[0];
-  const parts = [
-    `# Inference: ${inference.domain} - ${dateStr}`,
-    "",
-    `**Domain**: ${inference.domain}`,
-    `**Confidence**: ${inference.confidence}`,
-    `**Extracted**: ${timestamp.toISOString()}`,
-    "",
-    "## Insight",
-    "",
-    inference.insight,
-  ];
-
-  if (inference.supersedes) {
-    parts.push("", `**Supersedes**: ${inference.supersedes}`);
+    // Fall back to topic transcript candidates.
   }
 
-  parts.push("");
-  return parts.join("\n");
+  const sessionsDir = resolveSessionTranscriptsDirForAgent(agentId);
+  try {
+    const files = await fs.readdir(sessionsDir);
+    const prefix = `${sessionId}-topic-`;
+    const candidates = files.filter((file) => file.startsWith(prefix) && file.endsWith(".jsonl"));
+    if (candidates.length === 0) {
+      return undefined;
+    }
+    const ranked = await Promise.all(
+      candidates.map(async (fileName) => {
+        const filePath = path.join(sessionsDir, fileName);
+        const stat = await fs.stat(filePath);
+        return { filePath, mtimeMs: stat.mtimeMs };
+      }),
+    );
+    ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return ranked[0]?.filePath;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -201,32 +208,94 @@ async function runExtractionLLM(params: {
   }
 }
 
-/**
- * Write inference files to the workspace memory/inferences/ directory.
- */
-export async function writeInferenceFiles(params: {
-  inferences: Inference[];
-  outputDir: string;
-  timestamp: Date;
-  domainTag?: string;
-}): Promise<string[]> {
-  await fs.mkdir(params.outputDir, { recursive: true });
+function resolveConsolidationSettings(hookConfig: Record<string, unknown> | undefined): {
+  enabled: boolean;
+  threshold: number;
+} {
+  const consolidationRaw =
+    hookConfig && typeof hookConfig.consolidation === "object" && hookConfig.consolidation
+      ? (hookConfig.consolidation as Record<string, unknown>)
+      : undefined;
+  const enabledRaw = consolidationRaw?.enabled;
+  const thresholdRaw = consolidationRaw?.threshold;
+  const enabled = typeof enabledRaw === "boolean" ? enabledRaw : true;
+  const threshold =
+    typeof thresholdRaw === "number" && Number.isFinite(thresholdRaw) && thresholdRaw > 0
+      ? Math.floor(thresholdRaw)
+      : DEFAULT_CONSOLIDATION_THRESHOLD;
+  return { enabled, threshold };
+}
 
-  const written: string[] = [];
-  const dateStr = params.timestamp.toISOString().split("T")[0];
+function resolveDomainPromptOverride(params: {
+  hookConfig?: Record<string, unknown>;
+  inferenceDomain?: string;
+}): string | undefined {
+  const normalizedDomain = params.inferenceDomain?.trim().toLowerCase();
+  if (!normalizedDomain) {
+    return undefined;
+  }
+  const domainPromptsRaw = params.hookConfig?.domainPrompts;
+  if (!domainPromptsRaw || typeof domainPromptsRaw !== "object") {
+    return undefined;
+  }
+  const domainPrompts = domainPromptsRaw as Record<string, unknown>;
+  const override = domainPrompts[normalizedDomain];
+  if (typeof override !== "string" || !override.trim()) {
+    return undefined;
+  }
+  return override.trim();
+}
 
-  for (const inference of params.inferences) {
-    const hash = crypto.createHash("sha256").update(inference.insight).digest("hex").slice(0, 8);
-    const prefix = params.domainTag ? `${params.domainTag}-` : "";
-    const filename = `${prefix}${inference.domain}-${dateStr}-${hash}.md`;
-    const filePath = path.join(params.outputDir, filename);
-
-    const content = formatInferenceMarkdown(inference, params.timestamp);
-    await fs.writeFile(filePath, content, "utf-8");
-    written.push(filePath);
+function resolveExtractionPrompt(params: {
+  hookConfig?: Record<string, unknown>;
+  inferenceDomain?: string;
+}): string {
+  const domainOverride = resolveDomainPromptOverride({
+    hookConfig: params.hookConfig,
+    inferenceDomain: params.inferenceDomain,
+  });
+  if (domainOverride) {
+    return domainOverride;
   }
 
-  return written;
+  const globalOverride = params.hookConfig?.extractionPrompt;
+  if (typeof globalOverride === "string" && globalOverride.trim()) {
+    return globalOverride.trim();
+  }
+
+  const builtInDomainPrompt = resolveBuiltInExtractionPromptForDomain(params.inferenceDomain);
+  if (builtInDomainPrompt) {
+    return builtInDomainPrompt;
+  }
+
+  return DEFAULT_EXTRACTION_PROMPT;
+}
+
+function enqueueInferenceConsolidation(params: {
+  cfg: OpenClawConfig;
+  outputDir: string;
+  threshold: number;
+}): void {
+  const lockKey = path.resolve(params.outputDir);
+  if (consolidationInFlight.has(lockKey)) {
+    return;
+  }
+  consolidationInFlight.add(lockKey);
+  void (async () => {
+    try {
+      await consolidateInferences({
+        cfg: params.cfg,
+        inferencesDir: params.outputDir,
+        threshold: params.threshold,
+      });
+    } catch (err) {
+      log.warn("Inference consolidation task failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      consolidationInFlight.delete(lockKey);
+    }
+  })();
 }
 
 /**
@@ -242,14 +311,20 @@ const extractInferences: HookHandler = async (event) => {
 
     const context = event.context || {};
     const cfg = context.cfg as OpenClawConfig | undefined;
-    const hookConfig = resolveHookConfig(cfg, "inference-extraction");
+    const hookConfig = resolveHookConfig(cfg, "inference-extraction") as
+      | Record<string, unknown>
+      | undefined;
 
-    // Resolve workspace directory
+    // Resolve workspace directories
     const agentId = resolveAgentIdFromSessionKey(event.sessionKey);
     const workspaceDir = cfg
       ? resolveAgentWorkspaceDir(cfg, agentId)
       : path.join(resolveStateDir(process.env, os.homedir), "workspace");
-    const outputDir = path.join(workspaceDir, "memory", "inferences");
+    const globalOutputDir = resolveGlobalInferencesDir(workspaceDir);
+    const globalDigestPath = resolveGlobalInferenceDigestPath(
+      workspaceDir,
+      DEFAULT_INFERENCE_DIGEST_FILENAME,
+    );
 
     // Resolve configuration
     const minTurns =
@@ -264,13 +339,34 @@ const extractInferences: HookHandler = async (event) => {
       typeof hookConfig?.domainTag === "string" && hookConfig.domainTag.trim()
         ? hookConfig.domainTag.trim()
         : undefined;
+    const consolidation = resolveConsolidationSettings(hookConfig);
 
     // Get session file from previous session entry (before reset)
     const sessionEntry = (context.previousSessionEntry || context.sessionEntry || {}) as Record<
       string,
       unknown
     >;
-    const sessionFile = (sessionEntry.sessionFile as string) || undefined;
+    const spawnedBy =
+      typeof sessionEntry.spawnedBy === "string" ? sessionEntry.spawnedBy.trim() : undefined;
+    const inferenceDomain = resolveInferenceDomainScope({
+      sessionKey: event.sessionKey,
+      spawnedBy,
+    });
+    const domainOutputDir = inferenceDomain
+      ? resolveDomainInferencesDir(workspaceDir, inferenceDomain)
+      : undefined;
+    const domainDigestPath =
+      inferenceDomain && domainOutputDir
+        ? resolveDomainInferenceDigestPath(
+            workspaceDir,
+            inferenceDomain,
+            DEFAULT_INFERENCE_DIGEST_FILENAME,
+          )
+        : undefined;
+    const sessionFile = await resolveSessionFileForExtraction({
+      sessionEntry,
+      sessionKey: event.sessionKey,
+    });
 
     if (!sessionFile) {
       log.debug("No session file available, skipping extraction");
@@ -305,11 +401,12 @@ const extractInferences: HookHandler = async (event) => {
     // Build session content string
     const sessionContent = messages.join("\n");
 
-    // Resolve extraction prompt (allow user override via config)
-    const extractionPrompt =
-      typeof hookConfig?.extractionPrompt === "string" && hookConfig.extractionPrompt.trim()
-        ? hookConfig.extractionPrompt.trim()
-        : DEFAULT_EXTRACTION_PROMPT;
+    // Resolve extraction prompt by precedence:
+    // domainPrompts[domain] -> extractionPrompt -> built-in domain profile -> default prompt.
+    const extractionPrompt = resolveExtractionPrompt({
+      hookConfig,
+      inferenceDomain,
+    });
 
     // Call LLM
     log.debug("Running inference extraction LLM...");
@@ -328,17 +425,68 @@ const extractInferences: HookHandler = async (event) => {
       return;
     }
 
-    // Write files
-    const written = await writeInferenceFiles({
+    // Write global inference files
+    const writtenGlobal = await writeInferenceFiles({
       inferences,
-      outputDir,
+      outputDir: globalOutputDir,
       timestamp: event.timestamp,
       domainTag,
     });
+    const writtenDomain =
+      domainOutputDir != null
+        ? await writeInferenceFiles({
+            inferences,
+            outputDir: domainOutputDir,
+            timestamp: event.timestamp,
+            domainTag,
+          })
+        : [];
+    const written = [...writtenGlobal, ...writtenDomain];
+
+    try {
+      const globalDigestCount = await rebuildInferenceDigest({
+        inferencesDir: globalOutputDir,
+        digestFilePath: globalDigestPath,
+        maxEntries: DEFAULT_GLOBAL_INFERENCE_DIGEST_MAX_ENTRIES,
+      });
+      log.debug("Inference digest rebuilt", {
+        digestFile: globalDigestPath.replace(os.homedir(), "~"),
+        entries: globalDigestCount,
+      });
+      if (domainOutputDir && domainDigestPath) {
+        const domainDigestCount = await rebuildInferenceDigest({
+          inferencesDir: domainOutputDir,
+          digestFilePath: domainDigestPath,
+        });
+        log.debug("Domain inference digest rebuilt", {
+          domain: inferenceDomain,
+          digestFile: domainDigestPath.replace(os.homedir(), "~"),
+          entries: domainDigestCount,
+        });
+      }
+    } catch (digestErr) {
+      log.warn("Inference digest rebuild failed", {
+        errorMessage: digestErr instanceof Error ? digestErr.message : String(digestErr),
+      });
+    }
 
     log.info(`Extracted ${inferences.length} inference(s)`, {
       files: written.map((f) => f.replace(os.homedir(), "~")),
     });
+    if (consolidation.enabled) {
+      enqueueInferenceConsolidation({
+        cfg,
+        outputDir: globalOutputDir,
+        threshold: consolidation.threshold,
+      });
+      if (domainOutputDir) {
+        enqueueInferenceConsolidation({
+          cfg,
+          outputDir: domainOutputDir,
+          threshold: consolidation.threshold,
+        });
+      }
+    }
   } catch (err) {
     if (err instanceof Error) {
       log.error("Inference extraction failed", {
@@ -353,3 +501,4 @@ const extractInferences: HookHandler = async (event) => {
 };
 
 export default extractInferences;
+export { parseInferences, formatInferenceMarkdown, writeInferenceFiles, type Inference };
