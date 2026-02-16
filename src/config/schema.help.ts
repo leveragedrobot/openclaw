@@ -270,6 +270,61 @@ export const FIELD_HELP: Record<string, string> = {
   "agents.defaults.imageModel.primary":
     "Optional image model (provider/model) used when the primary model lacks image input.",
   "agents.defaults.imageModel.fallbacks": "Ordered fallback image models (provider/model).",
+  "agents.defaults.domainRouter":
+    "Optional domain conductor for persistent session routing (main session -> domain sessions).",
+  "agents.defaults.domainRouter.llmFallback":
+    "Optional LLM fallback routing when keyword matching resolves to catch-all.",
+  "agents.defaults.domainRouter.llmFallback.enabled":
+    "Enable LLM fallback classification for catch-all messages (default: false).",
+  "agents.defaults.domainRouter.llmFallback.mode":
+    'LLM fallback mode (default: "miss_only", only runs after keyword miss).',
+  "agents.defaults.domainRouter.llmFallback.timeoutMs":
+    "Timeout in milliseconds for fallback classification calls (default: 4000).",
+  "agents.defaults.domainRouter.llmFallback.maxChars":
+    "Maximum message characters passed to fallback classification (default: 280).",
+  "agents.defaults.domainRouter.enabled":
+    "Enable automatic routing from the main session into persistent domain sessions.",
+  "agents.defaults.domainRouter.defaultDomain":
+    'Catch-all domain id when no configured domain matches (default: "general").',
+  "agents.defaults.domainRouter.catchAllDomain": "Alias for defaultDomain (same behavior).",
+  "agents.defaults.domainRouter.minHits":
+    "Minimum keyword hits required before routing to a non-catch-all domain (default: 1).",
+  "agents.defaults.domainRouter.minConfidence":
+    "Minimum hit ratio (hits/tokens) required for non-catch-all routing (default: 0).",
+  "agents.defaults.domainRouter.domains":
+    "User-defined persistent domains to route into (id + optional keywords/aliases).",
+  "agents.defaults.domainRouter.domains.*.id":
+    "Stable domain id used in session keys (agent:<agentId>:domain:<id>).",
+  "agents.defaults.domainRouter.domains.*.keywords":
+    "Keyword hints used to route user messages to this domain.",
+  "agents.defaults.domainRouter.domains.*.aliases":
+    "Optional synonyms/alternate keywords for this domain.",
+  "agents.defaults.domainRouter.promotion":
+    "Catch-all topic promotion settings for suggesting/creating new domains.",
+  "agents.defaults.domainRouter.promotion.clustering":
+    "Optional lightweight n-gram clustering for catch-all promotion candidates.",
+  "agents.defaults.domainRouter.promotion.clustering.enabled":
+    "Enable cluster-assisted promotion candidate extraction (default: false).",
+  "agents.defaults.domainRouter.promotion.clustering.ngramMax":
+    "Maximum n-gram size used by clustering (default: 2).",
+  "agents.defaults.domainRouter.promotion.clustering.minClusterCount":
+    "Minimum cluster observations before eligibility checks (default: 3).",
+  "agents.defaults.domainRouter.promotion.enabled":
+    "Enable catch-all topic promotion checks (default: true).",
+  "agents.defaults.domainRouter.promotion.threshold":
+    "Promote/suggest after this many catch-all observations of a topic (default: 5).",
+  "agents.defaults.domainRouter.promotion.minDistinctDays":
+    "Require observations across this many distinct days before promotion (default: 3).",
+  "agents.defaults.domainRouter.promotion.minShare":
+    "Require this minimum topic share among catch-all traffic (default: 0.15).",
+  "agents.defaults.domainRouter.promotion.autoCreate":
+    "When true, promotion automatically creates a dynamic domain and routes to it.",
+  "agents.defaults.domainRouter.promotion.cooldownHours":
+    "Cooldown between repeated suggestions/promotions for the same topic (default: 24h).",
+  "agents.list[].domainRouter":
+    "Per-agent override for domain routing; merges over agents.defaults.domainRouter.",
+  "agents.list.*.domainRouter":
+    "Per-agent override for domain routing; merges over agents.defaults.domainRouter.",
   "agents.defaults.cliBackends": "Optional CLI backends for text-only fallback (claude-cli, etc.).",
   "agents.defaults.humanDelay.mode": 'Delay style for block replies ("off", "natural", "custom").',
   "agents.defaults.humanDelay.minMs": "Minimum delay in ms for custom humanDelay (default: 800).",

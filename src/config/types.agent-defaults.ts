@@ -25,6 +25,67 @@ export type AgentModelListConfig = {
   fallbacks?: string[];
 };
 
+export type DomainRouterDomainConfig = {
+  /** Stable domain id used in session keys: agent:<id>:domain:<domain>. */
+  id: string;
+  /** Optional keyword hints for routing classification. */
+  keywords?: string[];
+  /** Optional aliases/synonyms for routing classification. */
+  aliases?: string[];
+};
+
+export type DomainRouterPromotionConfig = {
+  /** Optional lightweight clustering for catch-all topic promotion. */
+  clustering?: {
+    /** Enable cluster-assisted promotion candidate tracking. Default: false. */
+    enabled?: boolean;
+    /** Maximum n-gram size to consider when extracting clusters. Default: 2. */
+    ngramMax?: number;
+    /** Minimum cluster observations before eligibility checks. Default: 3. */
+    minClusterCount?: number;
+  };
+  /** Enable/disable promotion checks for catch-all topics. Default: true. */
+  enabled?: boolean;
+  /** Promote/suggest after this many catch-all observations. Default: 5. */
+  threshold?: number;
+  /** Require observations across this many distinct days. Default: 3. */
+  minDistinctDays?: number;
+  /** Require topic share among catch-all messages. Default: 0.15. */
+  minShare?: number;
+  /** Auto-create promoted domains instead of only suggesting them. Default: false. */
+  autoCreate?: boolean;
+  /** Per-topic suggestion cooldown (hours). Default: 24. */
+  cooldownHours?: number;
+};
+
+export type DomainRouterConfig = {
+  /** Optional LLM fallback classification when keyword routing falls back to catch-all. */
+  llmFallback?: {
+    /** Enable LLM fallback routing. Default: false. */
+    enabled?: boolean;
+    /** Fallback mode. Default: "miss_only". */
+    mode?: "miss_only";
+    /** Timeout for LLM fallback classification in milliseconds. Default: 4000. */
+    timeoutMs?: number;
+    /** Max message characters included in fallback prompt. Default: 280. */
+    maxChars?: number;
+  };
+  /** Enable automatic domain routing from main-session messages. */
+  enabled?: boolean;
+  /** Fallback/catch-all domain id (default: "general"). */
+  defaultDomain?: string;
+  /** Alias for defaultDomain. */
+  catchAllDomain?: string;
+  /** Minimum keyword hits required before selecting a non-catch-all domain. */
+  minHits?: number;
+  /** Minimum confidence ratio (hits / tokens) to route to non-catch-all domain. */
+  minConfidence?: number;
+  /** User-defined persistent domains. */
+  domains?: DomainRouterDomainConfig[];
+  /** Catch-all topic promotion behavior. */
+  promotion?: DomainRouterPromotionConfig;
+};
+
 export type AgentContextPruningConfig = {
   mode?: "off" | "cache-ttl";
   /** TTL to consider cache expired (duration string, default unit: minutes). */
@@ -213,6 +274,8 @@ export type AgentDefaultsConfig = {
     /** Default thinking level for spawned sub-agents (e.g. "off", "low", "medium", "high"). */
     thinking?: string;
   };
+  /** Domain conductor/router for persistent domain session keys. */
+  domainRouter?: DomainRouterConfig;
   /** Optional sandbox settings for non-main sessions. */
   sandbox?: {
     /** Enable sandboxing for sessions. */
