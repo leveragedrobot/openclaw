@@ -55,32 +55,60 @@ import {
 const log = createSubsystemLogger("hooks/inference-extraction");
 const consolidationInFlight = new Set<string>();
 
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 function hasSessionReference(entry: Record<string, unknown> | undefined): boolean {
   if (!entry) {
     return false;
   }
-  const sessionFileRaw = entry.sessionFile;
-  if (typeof sessionFileRaw === "string" && sessionFileRaw.trim()) {
+  if (readNonEmptyString(entry.sessionFile)) {
     return true;
   }
-  const sessionIdRaw = entry.sessionId;
-  return typeof sessionIdRaw === "string" && sessionIdRaw.trim().length > 0;
+  return Boolean(readNonEmptyString(entry.sessionId));
+}
+
+function mergeSessionEntries(
+  contextEntry: Record<string, unknown>,
+  storeEntry: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = { ...storeEntry, ...contextEntry };
+  const sessionFile =
+    readNonEmptyString(contextEntry.sessionFile) ?? readNonEmptyString(storeEntry.sessionFile);
+  const sessionId =
+    readNonEmptyString(contextEntry.sessionId) ?? readNonEmptyString(storeEntry.sessionId);
+
+  if (sessionFile) {
+    merged.sessionFile = sessionFile;
+  } else {
+    delete merged.sessionFile;
+  }
+
+  if (sessionId) {
+    merged.sessionId = sessionId;
+  } else {
+    delete merged.sessionId;
+  }
+
+  return merged;
 }
 
 function resolveSessionEntryFromStore(params: {
   cfg?: OpenClawConfig;
   sessionKey: string;
   contextEntry: Record<string, unknown>;
+  forceLookup?: boolean;
 }): Record<string, unknown> {
-  if (!params.cfg || hasSessionReference(params.contextEntry)) {
+  if (!params.cfg || (!params.forceLookup && readNonEmptyString(params.contextEntry.sessionFile))) {
     return params.contextEntry;
   }
 
-  const sessionIdFromContextRaw = params.contextEntry.sessionId;
-  const sessionIdFromContext =
-    typeof sessionIdFromContextRaw === "string" && sessionIdFromContextRaw.trim()
-      ? sessionIdFromContextRaw.trim()
-      : undefined;
+  const sessionIdFromContext = readNonEmptyString(params.contextEntry.sessionId);
 
   const agentIdFromSessionKey = resolveAgentIdFromSessionKey(params.sessionKey);
   const defaultAgentId = resolveDefaultAgentId(params.cfg);
@@ -95,14 +123,14 @@ function resolveSessionEntryFromStore(params: {
 
     const directEntry = store[params.sessionKey];
     if (directEntry && hasSessionReference(directEntry as Record<string, unknown>)) {
-      return { ...(directEntry as Record<string, unknown>), ...params.contextEntry };
+      return mergeSessionEntries(params.contextEntry, directEntry as Record<string, unknown>);
     }
 
     const keyMatchedEntry = Object.entries(store).find(
       ([key]) => key.trim().toLowerCase() === normalizedSessionKey,
     )?.[1];
     if (keyMatchedEntry && hasSessionReference(keyMatchedEntry as Record<string, unknown>)) {
-      return { ...(keyMatchedEntry as Record<string, unknown>), ...params.contextEntry };
+      return mergeSessionEntries(params.contextEntry, keyMatchedEntry as Record<string, unknown>);
     }
 
     if (sessionIdFromContext) {
@@ -113,7 +141,10 @@ function resolveSessionEntryFromStore(params: {
         sessionIdMatchedEntry &&
         hasSessionReference(sessionIdMatchedEntry as Record<string, unknown>)
       ) {
-        return { ...(sessionIdMatchedEntry as Record<string, unknown>), ...params.contextEntry };
+        return mergeSessionEntries(
+          params.contextEntry,
+          sessionIdMatchedEntry as Record<string, unknown>,
+        );
       }
     }
   }
@@ -167,9 +198,47 @@ async function resolveSessionFileForExtraction(params: {
   sessionEntry: Record<string, unknown>;
   sessionKey: string;
 }): Promise<string | undefined> {
+  const findLatestMatchingFile = async (
+    directory: string,
+    matcher: (fileName: string) => boolean,
+  ): Promise<string | undefined> => {
+    try {
+      const files = await fs.readdir(directory);
+      const matched = files.filter(matcher);
+      if (matched.length === 0) {
+        return undefined;
+      }
+      const ranked = await Promise.all(
+        matched.map(async (fileName) => {
+          const filePath = path.join(directory, fileName);
+          const stat = await fs.stat(filePath);
+          return { filePath, mtimeMs: stat.mtimeMs };
+        }),
+      );
+      ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      return ranked[0]?.filePath;
+    } catch {
+      return undefined;
+    }
+  };
+
   const sessionFileRaw = params.sessionEntry.sessionFile;
   if (typeof sessionFileRaw === "string" && sessionFileRaw.trim()) {
-    return sessionFileRaw.trim();
+    const sessionFile = sessionFileRaw.trim();
+    try {
+      await fs.access(sessionFile);
+      return sessionFile;
+    } catch {
+      const staleDirectory = path.dirname(sessionFile);
+      const staleBaseName = path.basename(sessionFile);
+      const rotatedSessionFile = await findLatestMatchingFile(staleDirectory, (fileName) =>
+        fileName.startsWith(`${staleBaseName}.reset.`),
+      );
+      if (rotatedSessionFile) {
+        return rotatedSessionFile;
+      }
+      // Fall through to sessionId-based lookup below.
+    }
   }
 
   const sessionIdRaw = params.sessionEntry.sessionId;
@@ -188,25 +257,12 @@ async function resolveSessionFileForExtraction(params: {
   }
 
   const sessionsDir = resolveSessionTranscriptsDirForAgent(agentId);
-  try {
-    const files = await fs.readdir(sessionsDir);
-    const prefix = `${sessionId}-topic-`;
-    const candidates = files.filter((file) => file.startsWith(prefix) && file.endsWith(".jsonl"));
-    if (candidates.length === 0) {
-      return undefined;
-    }
-    const ranked = await Promise.all(
-      candidates.map(async (fileName) => {
-        const filePath = path.join(sessionsDir, fileName);
-        const stat = await fs.stat(filePath);
-        return { filePath, mtimeMs: stat.mtimeMs };
-      }),
-    );
-    ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return ranked[0]?.filePath;
-  } catch {
-    return undefined;
-  }
+  return findLatestMatchingFile(
+    sessionsDir,
+    (fileName) =>
+      (fileName.startsWith(`${sessionId}-topic-`) && fileName.endsWith(".jsonl")) ||
+      fileName.startsWith(`${sessionId}.jsonl.reset.`),
+  );
 }
 
 /**
@@ -414,11 +470,34 @@ const extractInferences: HookHandler = async (event) => {
     const contextSessionEntry = (context.previousSessionEntry ||
       context.sessionEntry ||
       {}) as Record<string, unknown>;
-    const sessionEntry = resolveSessionEntryFromStore({
+    let sessionEntry = resolveSessionEntryFromStore({
       cfg,
       sessionKey: event.sessionKey,
       contextEntry: contextSessionEntry,
     });
+    let sessionFile = await resolveSessionFileForExtraction({
+      sessionEntry,
+      sessionKey: event.sessionKey,
+    });
+
+    if (!sessionFile) {
+      sessionEntry = resolveSessionEntryFromStore({
+        cfg,
+        sessionKey: event.sessionKey,
+        contextEntry: contextSessionEntry,
+        forceLookup: true,
+      });
+      sessionFile = await resolveSessionFileForExtraction({
+        sessionEntry,
+        sessionKey: event.sessionKey,
+      });
+    }
+
+    if (!sessionFile) {
+      log.debug("No session file available, skipping extraction");
+      return;
+    }
+
     const spawnedBy =
       typeof sessionEntry.spawnedBy === "string" ? sessionEntry.spawnedBy.trim() : undefined;
     const inferenceDomain = resolveInferenceDomainScope({
@@ -436,15 +515,6 @@ const extractInferences: HookHandler = async (event) => {
             DEFAULT_INFERENCE_DIGEST_FILENAME,
           )
         : undefined;
-    const sessionFile = await resolveSessionFileForExtraction({
-      sessionEntry,
-      sessionKey: event.sessionKey,
-    });
-
-    if (!sessionFile) {
-      log.debug("No session file available, skipping extraction");
-      return;
-    }
 
     // Read messages
     const messages = await getSessionMessages(sessionFile, messageCount);

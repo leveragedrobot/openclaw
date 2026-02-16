@@ -242,6 +242,160 @@ describe("inference-extraction hook", () => {
       expect(digest).toContain("Store fallback works.");
     });
 
+    it("falls back to session store when context only has sessionId", async () => {
+      const tempDir = await makeTempWorkspace("openclaw-inference-store-sessionid-");
+      vi.stubEnv("OPENCLAW_STATE_DIR", tempDir);
+      vi.stubEnv("OPENCLAW_TEST_FAST", "0");
+      vi.stubEnv("VITEST", "");
+      vi.stubEnv("NODE_ENV", "production");
+
+      const sessionKey = "agent:main:domain:cerebro";
+      const contextSessionId = "context-only-session-id";
+      const storedSessionId = "store-session-id";
+      const sessionsDir = path.join(tempDir, "agents", "main", "sessions");
+      await fs.mkdir(sessionsDir, { recursive: true });
+      const sessionFile = await writeWorkspaceFile({
+        dir: sessionsDir,
+        name: `${storedSessionId}.jsonl`,
+        content: createMockSessionContent([
+          { role: "user", content: "msg1" },
+          { role: "assistant", content: "msg2" },
+          { role: "user", content: "msg3" },
+          { role: "assistant", content: "msg4" },
+          { role: "user", content: "msg5" },
+          { role: "assistant", content: "msg6" },
+        ]),
+      });
+      await writeWorkspaceFile({
+        dir: sessionsDir,
+        name: "sessions.json",
+        content: JSON.stringify(
+          {
+            [sessionKey]: {
+              sessionId: storedSessionId,
+              sessionFile,
+              updatedAt: Date.now(),
+            },
+          },
+          null,
+          2,
+        ),
+      });
+
+      vi.mocked(runEmbeddedPiAgent).mockResolvedValueOnce({
+        payloads: [
+          {
+            text: '[{"domain":"behavior","insight":"SessionId fallback works.","confidence":"high"}]',
+          },
+        ],
+      } as Awaited<ReturnType<typeof runEmbeddedPiAgent>>);
+
+      const cfg: OpenClawConfig = {
+        agents: { defaults: { workspace: tempDir } },
+        hooks: {
+          internal: {
+            entries: {
+              "inference-extraction": {
+                minTurns: 1,
+                messages: 50,
+              },
+            },
+          },
+        },
+      };
+
+      const event = createHookEvent("command", "reset", sessionKey, {
+        cfg,
+        previousSessionEntry: {
+          sessionId: contextSessionId,
+        },
+      });
+
+      await handler(event);
+
+      const digestPath = path.join(tempDir, "memory", DEFAULT_INFERENCE_DIGEST_FILENAME);
+      const digest = await fs.readFile(digestPath, "utf-8");
+      expect(digest).toContain("SessionId fallback works.");
+    });
+
+    it("uses rotated reset transcript when context sessionFile is stale", async () => {
+      const tempDir = await makeTempWorkspace("openclaw-inference-rotated-session-");
+      vi.stubEnv("OPENCLAW_STATE_DIR", tempDir);
+      vi.stubEnv("OPENCLAW_TEST_FAST", "0");
+      vi.stubEnv("VITEST", "");
+      vi.stubEnv("NODE_ENV", "production");
+
+      const sessionKey = "agent:main:domain:cerebro";
+      const sessionId = "rotated-session";
+      const sessionsDir = path.join(tempDir, "agents", "main", "sessions");
+      await fs.mkdir(sessionsDir, { recursive: true });
+      const staleSessionFile = path.join(sessionsDir, `${sessionId}.jsonl`);
+      const rotatedSessionFile = await writeWorkspaceFile({
+        dir: sessionsDir,
+        name: `${sessionId}.jsonl.reset.2026-02-16T10-09-58.910Z`,
+        content: createMockSessionContent([
+          { role: "user", content: "msg1" },
+          { role: "assistant", content: "msg2" },
+          { role: "user", content: "msg3" },
+          { role: "assistant", content: "msg4" },
+          { role: "user", content: "msg5" },
+          { role: "assistant", content: "msg6" },
+        ]),
+      });
+      await writeWorkspaceFile({
+        dir: sessionsDir,
+        name: "sessions.json",
+        content: JSON.stringify(
+          {
+            [sessionKey]: {
+              sessionId,
+              sessionFile: staleSessionFile,
+              updatedAt: Date.now(),
+            },
+          },
+          null,
+          2,
+        ),
+      });
+
+      vi.mocked(runEmbeddedPiAgent).mockResolvedValueOnce({
+        payloads: [
+          {
+            text: '[{"domain":"behavior","insight":"Rotated transcript fallback works.","confidence":"high"}]',
+          },
+        ],
+      } as Awaited<ReturnType<typeof runEmbeddedPiAgent>>);
+
+      const cfg: OpenClawConfig = {
+        agents: { defaults: { workspace: tempDir } },
+        hooks: {
+          internal: {
+            entries: {
+              "inference-extraction": {
+                minTurns: 1,
+                messages: 50,
+              },
+            },
+          },
+        },
+      };
+
+      const event = createHookEvent("command", "reset", sessionKey, {
+        cfg,
+        previousSessionEntry: {
+          sessionId,
+          sessionFile: staleSessionFile,
+        },
+      });
+
+      await handler(event);
+
+      const digestPath = path.join(tempDir, "memory", DEFAULT_INFERENCE_DIGEST_FILENAME);
+      const digest = await fs.readFile(digestPath, "utf-8");
+      expect(digest).toContain("Rotated transcript fallback works.");
+      await expect(fs.access(rotatedSessionFile)).resolves.toBeUndefined();
+    });
+
     it("writes both global and domain inference artifacts for domain-scoped sessions", async () => {
       const tempDir = await makeTempWorkspace("openclaw-inference-domain-");
       const sessionsDir = path.join(tempDir, "sessions");
