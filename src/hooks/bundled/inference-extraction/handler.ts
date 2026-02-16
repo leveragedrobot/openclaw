@@ -11,6 +11,7 @@ import path from "node:path";
 import type { OpenClawConfig } from "../../../config/config.js";
 import type { HookHandler } from "../../hooks.js";
 import {
+  listAgentIds,
   resolveDefaultAgentId,
   resolveAgentWorkspaceDir,
   resolveAgentDir,
@@ -18,6 +19,8 @@ import {
 import { runEmbeddedPiAgent } from "../../../agents/pi-embedded.js";
 import { resolveStateDir } from "../../../config/paths.js";
 import {
+  loadSessionStore,
+  resolveStorePath,
   resolveSessionTranscriptPath,
   resolveSessionTranscriptsDirForAgent,
 } from "../../../config/sessions.js";
@@ -51,6 +54,72 @@ import {
 
 const log = createSubsystemLogger("hooks/inference-extraction");
 const consolidationInFlight = new Set<string>();
+
+function hasSessionReference(entry: Record<string, unknown> | undefined): boolean {
+  if (!entry) {
+    return false;
+  }
+  const sessionFileRaw = entry.sessionFile;
+  if (typeof sessionFileRaw === "string" && sessionFileRaw.trim()) {
+    return true;
+  }
+  const sessionIdRaw = entry.sessionId;
+  return typeof sessionIdRaw === "string" && sessionIdRaw.trim().length > 0;
+}
+
+function resolveSessionEntryFromStore(params: {
+  cfg?: OpenClawConfig;
+  sessionKey: string;
+  contextEntry: Record<string, unknown>;
+}): Record<string, unknown> {
+  if (!params.cfg || hasSessionReference(params.contextEntry)) {
+    return params.contextEntry;
+  }
+
+  const sessionIdFromContextRaw = params.contextEntry.sessionId;
+  const sessionIdFromContext =
+    typeof sessionIdFromContextRaw === "string" && sessionIdFromContextRaw.trim()
+      ? sessionIdFromContextRaw.trim()
+      : undefined;
+
+  const agentIdFromSessionKey = resolveAgentIdFromSessionKey(params.sessionKey);
+  const defaultAgentId = resolveDefaultAgentId(params.cfg);
+  const candidates = Array.from(
+    new Set([agentIdFromSessionKey, defaultAgentId, ...listAgentIds(params.cfg)]),
+  );
+  const normalizedSessionKey = params.sessionKey.trim().toLowerCase();
+
+  for (const candidateAgentId of candidates) {
+    const storePath = resolveStorePath(params.cfg.session?.store, { agentId: candidateAgentId });
+    const store = loadSessionStore(storePath);
+
+    const directEntry = store[params.sessionKey];
+    if (directEntry && hasSessionReference(directEntry as Record<string, unknown>)) {
+      return { ...(directEntry as Record<string, unknown>), ...params.contextEntry };
+    }
+
+    const keyMatchedEntry = Object.entries(store).find(
+      ([key]) => key.trim().toLowerCase() === normalizedSessionKey,
+    )?.[1];
+    if (keyMatchedEntry && hasSessionReference(keyMatchedEntry as Record<string, unknown>)) {
+      return { ...(keyMatchedEntry as Record<string, unknown>), ...params.contextEntry };
+    }
+
+    if (sessionIdFromContext) {
+      const sessionIdMatchedEntry = Object.values(store).find(
+        (entry) => entry?.sessionId?.trim() === sessionIdFromContext,
+      );
+      if (
+        sessionIdMatchedEntry &&
+        hasSessionReference(sessionIdMatchedEntry as Record<string, unknown>)
+      ) {
+        return { ...(sessionIdMatchedEntry as Record<string, unknown>), ...params.contextEntry };
+      }
+    }
+  }
+
+  return params.contextEntry;
+}
 
 /**
  * Read and parse session messages from a JSONL transcript file.
@@ -342,10 +411,14 @@ const extractInferences: HookHandler = async (event) => {
     const consolidation = resolveConsolidationSettings(hookConfig);
 
     // Get session file from previous session entry (before reset)
-    const sessionEntry = (context.previousSessionEntry || context.sessionEntry || {}) as Record<
-      string,
-      unknown
-    >;
+    const contextSessionEntry = (context.previousSessionEntry ||
+      context.sessionEntry ||
+      {}) as Record<string, unknown>;
+    const sessionEntry = resolveSessionEntryFromStore({
+      cfg,
+      sessionKey: event.sessionKey,
+      contextEntry: contextSessionEntry,
+    });
     const spawnedBy =
       typeof sessionEntry.spawnedBy === "string" ? sessionEntry.spawnedBy.trim() : undefined;
     const inferenceDomain = resolveInferenceDomainScope({

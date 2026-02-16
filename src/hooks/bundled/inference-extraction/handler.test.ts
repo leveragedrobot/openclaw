@@ -169,6 +169,79 @@ describe("inference-extraction hook", () => {
       await expect(fs.access(sessionFile)).resolves.toBeUndefined();
     });
 
+    it("falls back to session store when hook context has no session reference", async () => {
+      const tempDir = await makeTempWorkspace("openclaw-inference-store-fallback-");
+      vi.stubEnv("OPENCLAW_STATE_DIR", tempDir);
+      vi.stubEnv("OPENCLAW_TEST_FAST", "0");
+      vi.stubEnv("VITEST", "");
+      vi.stubEnv("NODE_ENV", "production");
+
+      const sessionKey = "agent:main:domain:cerebro";
+      const sessionId = "store-fallback-session";
+      const sessionsDir = path.join(tempDir, "agents", "main", "sessions");
+      await fs.mkdir(sessionsDir, { recursive: true });
+      const sessionFile = await writeWorkspaceFile({
+        dir: sessionsDir,
+        name: `${sessionId}.jsonl`,
+        content: createMockSessionContent([
+          { role: "user", content: "msg1" },
+          { role: "assistant", content: "msg2" },
+          { role: "user", content: "msg3" },
+          { role: "assistant", content: "msg4" },
+          { role: "user", content: "msg5" },
+          { role: "assistant", content: "msg6" },
+        ]),
+      });
+      await writeWorkspaceFile({
+        dir: sessionsDir,
+        name: "sessions.json",
+        content: JSON.stringify(
+          {
+            [sessionKey]: {
+              sessionId,
+              sessionFile,
+              updatedAt: Date.now(),
+            },
+          },
+          null,
+          2,
+        ),
+      });
+
+      vi.mocked(runEmbeddedPiAgent).mockResolvedValueOnce({
+        payloads: [
+          {
+            text: '[{"domain":"behavior","insight":"Store fallback works.","confidence":"high"}]',
+          },
+        ],
+      } as Awaited<ReturnType<typeof runEmbeddedPiAgent>>);
+
+      const cfg: OpenClawConfig = {
+        agents: { defaults: { workspace: tempDir } },
+        hooks: {
+          internal: {
+            entries: {
+              "inference-extraction": {
+                minTurns: 1,
+                messages: 50,
+              },
+            },
+          },
+        },
+      };
+
+      const event = createHookEvent("command", "reset", sessionKey, {
+        cfg,
+        previousSessionEntry: {},
+      });
+
+      await handler(event);
+
+      const digestPath = path.join(tempDir, "memory", DEFAULT_INFERENCE_DIGEST_FILENAME);
+      const digest = await fs.readFile(digestPath, "utf-8");
+      expect(digest).toContain("Store fallback works.");
+    });
+
     it("writes both global and domain inference artifacts for domain-scoped sessions", async () => {
       const tempDir = await makeTempWorkspace("openclaw-inference-domain-");
       const sessionsDir = path.join(tempDir, "sessions");
