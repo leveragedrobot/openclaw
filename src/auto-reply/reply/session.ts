@@ -30,10 +30,12 @@ import { archiveSessionTranscripts } from "../../gateway/session-utils.fs.js";
 import { deliverSessionMaintenanceWarning } from "../../infra/session-maintenance-warning.js";
 import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
 import { normalizeMainKey } from "../../routing/session-key.js";
+import { resolveDomainRouterDecision } from "../../sessions/domain-router.js";
 import { normalizeSessionDeliveryFields } from "../../utils/delivery-context.js";
 import { resolveCommandAuthorization } from "../command-auth.js";
 import { normalizeInboundTextNewlines } from "./inbound-text.js";
 import { stripMentions, stripStructuralPrefixes } from "./mentions.js";
+import { triggerImplicitSessionResetHook } from "./reset-hooks.js";
 
 export type SessionInitResult = {
   sessionCtx: TemplateContext;
@@ -199,8 +201,16 @@ export async function initSessionState(params: {
   }
 
   sessionKey = resolveSessionKey(sessionScope, sessionCtxForState, mainKey);
+  const routedDomain = await resolveDomainRouterDecision({
+    cfg,
+    agentId,
+    sessionKey,
+    message: strippedForReset,
+  });
+  if (routedDomain?.sessionKey && routedDomain.sessionKey !== sessionKey) {
+    sessionKey = routedDomain.sessionKey;
+  }
   const entry = sessionStore[sessionKey];
-  const previousSessionEntry = resetTriggered && entry ? { ...entry } : undefined;
   const now = Date.now();
   const isThread = resolveThreadFlag({
     sessionKey,
@@ -226,6 +236,9 @@ export async function initSessionState(params: {
   const freshEntry = entry
     ? evaluateSessionFreshness({ updatedAt: entry.updatedAt, now, policy: resetPolicy }).fresh
     : false;
+  const stalePolicyResetTriggered = !resetTriggered && !!entry && !freshEntry;
+  const previousSessionEntry =
+    (resetTriggered || stalePolicyResetTriggered) && entry ? { ...entry } : undefined;
 
   if (!isNewSession && freshEntry) {
     sessionId = entry.sessionId;
@@ -380,6 +393,17 @@ export async function initSessionState(params: {
         }),
     },
   );
+
+  if (stalePolicyResetTriggered && previousSessionEntry) {
+    await triggerImplicitSessionResetHook({
+      cfg,
+      sessionKey,
+      sessionEntry,
+      previousSessionEntry,
+      reason: "stale_policy",
+      commandSource: "auto-reply:session-freshness",
+    });
+  }
 
   // Archive old transcript so it doesn't accumulate on disk (#14869).
   if (previousSessionEntry?.sessionId) {

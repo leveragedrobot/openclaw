@@ -1,12 +1,17 @@
 import { randomUUID } from "node:crypto";
+import type { MsgContext } from "../../auto-reply/templating.js";
 import type { GatewayRequestHandlers } from "./types.js";
 import { listAgentIds } from "../../agents/agent-scope.js";
+import { isControlCommandMessage } from "../../auto-reply/command-detection.js";
+import { dispatchInboundMessage } from "../../auto-reply/dispatch.js";
+import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.js";
 import { agentCommand } from "../../commands/agent.js";
 import { loadConfig } from "../../config/config.js";
 import {
   resolveAgentIdFromSessionKey,
   resolveExplicitAgentSessionKey,
   resolveAgentMainSessionKey,
+  resolveMainSessionKey,
   type SessionEntry,
   updateSessionStore,
 } from "../../config/sessions.js";
@@ -15,8 +20,9 @@ import {
   resolveAgentDeliveryPlan,
   resolveAgentOutboundTarget,
 } from "../../infra/outbound/agent-delivery.js";
-import { normalizeAgentId } from "../../routing/session-key.js";
+import { normalizeAgentId, normalizeMainKey } from "../../routing/session-key.js";
 import { defaultRuntime } from "../../runtime.js";
+import { resolveDomainRouterDecision } from "../../sessions/domain-router.js";
 import { normalizeInputProvenance, type InputProvenance } from "../../sessions/input-provenance.js";
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
 import { normalizeSessionDeliveryFields } from "../../utils/delivery-context.js";
@@ -47,6 +53,96 @@ import {
 import { formatForLog } from "../ws-log.js";
 import { waitForAgentJob } from "./agent-job.js";
 import { injectTimestamp, timestampOptsFromConfig } from "./agent-timestamp.js";
+
+async function runInlineControlCommand(params: {
+  cfg: ReturnType<typeof loadConfig>;
+  message: string;
+  runId: string;
+  sessionKey: string;
+  to?: string;
+  senderId?: string;
+  senderName?: string;
+  scopes?: string[];
+}): Promise<{
+  payloads: Array<{ text?: string; mediaUrl?: string | null; mediaUrls?: string[] }>;
+}> {
+  const payloads: Array<{ text?: string; mediaUrl?: string | null; mediaUrls?: string[] }> = [];
+  const dispatcher = createReplyDispatcher({
+    deliver: async (payload, info) => {
+      if (info.kind !== "final") {
+        return;
+      }
+      payloads.push({
+        text: typeof payload.text === "string" ? payload.text : undefined,
+        mediaUrl: typeof payload.mediaUrl === "string" ? payload.mediaUrl : null,
+        mediaUrls: Array.isArray(payload.mediaUrls)
+          ? payload.mediaUrls.filter((value): value is string => typeof value === "string")
+          : undefined,
+      });
+    },
+  });
+
+  const message = params.message.trim();
+  const to = params.to?.trim() || "internal:agent";
+  const from = params.senderId?.trim() || "internal:operator";
+  const ctx: MsgContext = {
+    Body: message,
+    BodyForAgent: message,
+    BodyForCommands: message,
+    RawBody: message,
+    CommandBody: message,
+    SessionKey: params.sessionKey,
+    To: to,
+    From: from,
+    Provider: INTERNAL_MESSAGE_CHANNEL,
+    Surface: INTERNAL_MESSAGE_CHANNEL,
+    OriginatingChannel: INTERNAL_MESSAGE_CHANNEL,
+    OriginatingTo: to,
+    ChatType: "direct",
+    CommandAuthorized: true,
+    MessageSid: params.runId,
+    SenderId: params.senderId,
+    SenderName: params.senderName,
+    SenderUsername: params.senderName,
+    GatewayClientScopes: params.scopes,
+  };
+
+  await dispatchInboundMessage({
+    ctx,
+    cfg: params.cfg,
+    dispatcher,
+    replyOptions: {
+      runId: params.runId,
+    },
+  });
+
+  return { payloads };
+}
+
+function resolveControlCommandSessionKey(params: {
+  cfg: ReturnType<typeof loadConfig>;
+  resolvedSessionKey?: string;
+  requestedSessionKey?: string;
+  sessionId?: string;
+}): string | undefined {
+  const direct = params.resolvedSessionKey?.trim() || params.requestedSessionKey?.trim();
+  if (direct) {
+    return direct;
+  }
+  const sessionId = params.sessionId?.trim();
+  if (!sessionId) {
+    return undefined;
+  }
+  const lowered = sessionId.toLowerCase();
+  if (sessionId.startsWith("agent:") || lowered === "global") {
+    return lowered === "global" ? "global" : sessionId;
+  }
+  const mainAlias = normalizeMainKey(params.cfg.session?.mainKey);
+  if (lowered === "main" || lowered === mainAlias.toLowerCase()) {
+    return resolveMainSessionKey(params.cfg);
+  }
+  return undefined;
+}
 
 export const agentHandlers: GatewayRequestHandlers = {
   agent: async ({ params, respond, context, client }) => {
@@ -147,11 +243,15 @@ export const agentHandlers: GatewayRequestHandlers = {
       }
     }
 
-    // Inject timestamp into messages that don't already have one.
-    // Channel messages (Discord, Telegram, etc.) get timestamps via envelope
-    // formatting in a separate code path — they never reach this handler.
-    // See: https://github.com/moltbot/moltbot/issues/3658
-    message = injectTimestamp(message, timestampOptsFromConfig(cfg));
+    const isControlMessage =
+      images.length === 0 && message.trim().length > 0 && isControlCommandMessage(message, cfg);
+    if (!isControlMessage) {
+      // Inject timestamp into messages that don't already have one.
+      // Channel messages (Discord, Telegram, etc.) get timestamps via envelope
+      // formatting in a separate code path — they never reach this handler.
+      // See: https://github.com/moltbot/moltbot/issues/3658
+      message = injectTimestamp(message, timestampOptsFromConfig(cfg));
+    }
 
     const isKnownGatewayChannel = (value: string): boolean => isGatewayMessageChannel(value);
     const channelHints = [request.channel, request.replyChannel]
@@ -194,7 +294,7 @@ export const agentHandlers: GatewayRequestHandlers = {
       typeof request.sessionKey === "string" && request.sessionKey.trim()
         ? request.sessionKey.trim()
         : undefined;
-    const requestedSessionKey =
+    let requestedSessionKey =
       requestedSessionKeyRaw ??
       resolveExplicitAgentSessionKey({
         cfg,
@@ -221,14 +321,36 @@ export const agentHandlers: GatewayRequestHandlers = {
     let resolvedSessionKey = requestedSessionKey;
 
     if (requestedSessionKey) {
-      const { cfg, storePath, entry, canonicalKey } = loadSessionEntry(requestedSessionKey);
-      cfgForAgent = cfg;
+      let loaded = loadSessionEntry(requestedSessionKey);
+      let loadedCfg = loaded.cfg;
+      let storePath = loaded.storePath;
+      let entry = loaded.entry;
+      let canonicalKey = loaded.canonicalKey;
+      if (!isControlMessage) {
+        const routed = await resolveDomainRouterDecision({
+          cfg: loadedCfg,
+          agentId: resolveAgentIdFromSessionKey(canonicalKey),
+          sessionKey: canonicalKey,
+          message,
+          lane: request.lane,
+        });
+        if (routed && routed.sessionKey !== canonicalKey) {
+          requestedSessionKey = routed.sessionKey;
+          loaded = loadSessionEntry(requestedSessionKey);
+          loadedCfg = loaded.cfg;
+          storePath = loaded.storePath;
+          entry = loaded.entry;
+          canonicalKey = loaded.canonicalKey;
+        }
+      }
+
+      cfgForAgent = loadedCfg;
       const now = Date.now();
       const sessionId = entry?.sessionId ?? randomUUID();
       const labelValue = request.label?.trim() || entry?.label;
       const sessionAgent = resolveAgentIdFromSessionKey(canonicalKey);
       spawnedByValue = canonicalizeSpawnedByForAgent(
-        cfg,
+        loadedCfg,
         sessionAgent,
         spawnedByValue || entry?.spawnedBy,
       );
@@ -277,7 +399,7 @@ export const agentHandlers: GatewayRequestHandlers = {
       };
       sessionEntry = nextEntry;
       const sendPolicy = resolveSendPolicy({
-        cfg,
+        cfg: loadedCfg,
         entry,
         sessionKey: canonicalKey,
         channel: entry?.channel,
@@ -295,12 +417,13 @@ export const agentHandlers: GatewayRequestHandlers = {
       const canonicalSessionKey = canonicalKey;
       resolvedSessionKey = canonicalSessionKey;
       const agentId = resolveAgentIdFromSessionKey(canonicalSessionKey);
-      const mainSessionKey = resolveAgentMainSessionKey({ cfg, agentId });
+      const mainSessionKey = resolveAgentMainSessionKey({ cfg: loadedCfg, agentId });
       if (storePath) {
+        const storeKey = requestedSessionKey ?? canonicalSessionKey;
         await updateSessionStore(storePath, (store) => {
           const target = resolveGatewaySessionStoreTarget({
-            cfg,
-            key: requestedSessionKey,
+            cfg: loadedCfg,
+            key: storeKey,
             store,
           });
           pruneLegacyStoreKeys({
@@ -322,6 +445,14 @@ export const agentHandlers: GatewayRequestHandlers = {
     }
 
     const runId = idem;
+    const inlineControlSessionKey = isControlMessage
+      ? resolveControlCommandSessionKey({
+          cfg: cfgForAgent ?? cfg,
+          resolvedSessionKey,
+          requestedSessionKey,
+          sessionId: resolvedSessionId ?? request.sessionId,
+        })
+      : undefined;
     const connId = typeof client?.connId === "string" ? client.connId : undefined;
     const wantsToolEvents = hasGatewayClientCap(
       client?.connect?.caps,
@@ -394,42 +525,61 @@ export const agentHandlers: GatewayRequestHandlers = {
 
     const resolvedThreadId = explicitThreadId ?? deliveryPlan.resolvedThreadId;
 
-    void agentCommand(
-      {
-        message,
-        images,
-        to: resolvedTo,
-        sessionId: resolvedSessionId,
-        sessionKey: resolvedSessionKey,
-        thinking: request.thinking,
-        deliver,
-        deliveryTargetMode,
-        channel: resolvedChannel,
-        accountId: resolvedAccountId,
-        threadId: resolvedThreadId,
-        runContext: {
-          messageChannel: resolvedChannel,
+    const runAgentTurn = async () => {
+      if (isControlMessage && inlineControlSessionKey) {
+        const inline = await runInlineControlCommand({
+          cfg: cfgForAgent ?? cfg,
+          message,
+          runId,
+          sessionKey: inlineControlSessionKey,
+          to: resolvedTo,
+          senderId: client?.connect?.client?.id,
+          senderName: client?.connect?.client?.displayName,
+          scopes: client?.connect?.scopes,
+        });
+        return {
+          payloads: inline.payloads,
+        };
+      }
+      return await agentCommand(
+        {
+          message,
+          images,
+          to: resolvedTo,
+          sessionId: resolvedSessionId,
+          sessionKey: resolvedSessionKey,
+          thinking: request.thinking,
+          deliver,
+          deliveryTargetMode,
+          channel: resolvedChannel,
           accountId: resolvedAccountId,
+          threadId: resolvedThreadId,
+          runContext: {
+            messageChannel: resolvedChannel,
+            accountId: resolvedAccountId,
+            groupId: resolvedGroupId,
+            groupChannel: resolvedGroupChannel,
+            groupSpace: resolvedGroupSpace,
+            currentThreadTs: resolvedThreadId != null ? String(resolvedThreadId) : undefined,
+          },
           groupId: resolvedGroupId,
           groupChannel: resolvedGroupChannel,
           groupSpace: resolvedGroupSpace,
-          currentThreadTs: resolvedThreadId != null ? String(resolvedThreadId) : undefined,
+          spawnedBy: spawnedByValue,
+          timeout: request.timeout?.toString(),
+          bestEffortDeliver,
+          messageChannel: resolvedChannel,
+          runId,
+          lane: request.lane,
+          extraSystemPrompt: request.extraSystemPrompt,
+          inputProvenance,
         },
-        groupId: resolvedGroupId,
-        groupChannel: resolvedGroupChannel,
-        groupSpace: resolvedGroupSpace,
-        spawnedBy: spawnedByValue,
-        timeout: request.timeout?.toString(),
-        bestEffortDeliver,
-        messageChannel: resolvedChannel,
-        runId,
-        lane: request.lane,
-        extraSystemPrompt: request.extraSystemPrompt,
-        inputProvenance,
-      },
-      defaultRuntime,
-      context.deps,
-    )
+        defaultRuntime,
+        context.deps,
+      );
+    };
+
+    void runAgentTurn()
       .then((result) => {
         const payload = {
           runId,

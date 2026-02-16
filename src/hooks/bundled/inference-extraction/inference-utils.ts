@@ -98,7 +98,7 @@ function normalizeJsonCandidate(raw: string): string {
     .replace(/,\s*([}\]])/g, "$1");
 }
 
-function parseCandidateJson(raw: string): unknown | null {
+function parseCandidateJson(raw: string): unknown {
   const trimmed = raw.trim();
   if (!trimmed) {
     return null;

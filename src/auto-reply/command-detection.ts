@@ -7,6 +7,8 @@ import {
 } from "./commands-registry.js";
 import { isAbortTrigger } from "./reply/abort.js";
 
+const RESET_CONTROL_RE = /^\/(?:new|reset)(?:$|\s|:)/i;
+
 export function hasControlCommand(
   text?: string,
   cfg?: OpenClawConfig,
@@ -61,6 +63,9 @@ export function isControlCommandMessage(
     return true;
   }
   const normalized = normalizeCommandBody(trimmed, options).trim().toLowerCase();
+  if (RESET_CONTROL_RE.test(normalized)) {
+    return true;
+  }
   return isAbortTrigger(normalized);
 }
 
