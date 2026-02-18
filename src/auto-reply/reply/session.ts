@@ -29,7 +29,7 @@ import {
 import { archiveSessionTranscripts } from "../../gateway/session-utils.fs.js";
 import { deliverSessionMaintenanceWarning } from "../../infra/session-maintenance-warning.js";
 import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
-import { normalizeMainKey } from "../../routing/session-key.js";
+import { buildAgentMainSessionKey, normalizeMainKey } from "../../routing/session-key.js";
 import { resolveDomainRouterDecision } from "../../sessions/domain-router.js";
 import { normalizeSessionDeliveryFields } from "../../utils/delivery-context.js";
 import { resolveCommandAuthorization } from "../command-auth.js";
@@ -96,6 +96,75 @@ function forkSessionFromParent(params: {
   } catch {
     return null;
   }
+}
+
+function resolveMostRecentMatchingDomainSession(params: {
+  sessionStore: Record<string, SessionEntry>;
+  agentId: string;
+  ctx: MsgContext;
+}): string | undefined {
+  const incoming = normalizeSessionDeliveryFields({
+    deliveryContext: {
+      channel:
+        (params.ctx.OriginatingChannel as string | undefined) ??
+        params.ctx.Surface ??
+        params.ctx.Provider,
+      to: params.ctx.OriginatingTo ?? params.ctx.To ?? params.ctx.From,
+      accountId: params.ctx.AccountId,
+      threadId: params.ctx.MessageThreadId,
+    },
+  }).deliveryContext;
+
+  if (!incoming?.channel && !incoming?.to && !incoming?.accountId) {
+    return undefined;
+  }
+
+  const domainPrefix = `agent:${params.agentId}:domain:`;
+  let selectedKey: string | undefined;
+  let selectedUpdatedAt = Number.NEGATIVE_INFINITY;
+
+  for (const [candidateKey, candidateEntry] of Object.entries(params.sessionStore)) {
+    if (!candidateEntry || !candidateKey.startsWith(domainPrefix)) {
+      continue;
+    }
+
+    const candidateContext = normalizeSessionDeliveryFields({
+      channel: candidateEntry.channel,
+      lastChannel: candidateEntry.lastChannel,
+      lastTo: candidateEntry.lastTo,
+      lastAccountId: candidateEntry.lastAccountId,
+      lastThreadId: candidateEntry.lastThreadId,
+      deliveryContext: candidateEntry.deliveryContext,
+    }).deliveryContext;
+
+    if (!candidateContext) {
+      continue;
+    }
+
+    if (incoming.channel && candidateContext.channel !== incoming.channel) {
+      continue;
+    }
+    if (incoming.to && candidateContext.to !== incoming.to) {
+      continue;
+    }
+    if (incoming.accountId && candidateContext.accountId !== incoming.accountId) {
+      continue;
+    }
+    if (incoming.threadId && candidateContext.threadId !== incoming.threadId) {
+      continue;
+    }
+
+    const updatedAt =
+      typeof candidateEntry.updatedAt === "number" && Number.isFinite(candidateEntry.updatedAt)
+        ? candidateEntry.updatedAt
+        : Number.NEGATIVE_INFINITY;
+    if (updatedAt > selectedUpdatedAt) {
+      selectedKey = candidateKey;
+      selectedUpdatedAt = updatedAt;
+    }
+  }
+
+  return selectedKey;
 }
 
 export async function initSessionState(params: {
@@ -201,6 +270,10 @@ export async function initSessionState(params: {
   }
 
   sessionKey = resolveSessionKey(sessionScope, sessionCtxForState, mainKey);
+  const canonicalMainSessionKey = buildAgentMainSessionKey({
+    agentId,
+    mainKey,
+  });
   const routedDomain = await resolveDomainRouterDecision({
     cfg,
     agentId,
@@ -209,6 +282,15 @@ export async function initSessionState(params: {
   });
   if (routedDomain?.sessionKey && routedDomain.sessionKey !== sessionKey) {
     sessionKey = routedDomain.sessionKey;
+  } else if (resetTriggered && !targetSessionKey && sessionKey === canonicalMainSessionKey) {
+    const activeDomainSession = resolveMostRecentMatchingDomainSession({
+      sessionStore,
+      agentId,
+      ctx: sessionCtxForState,
+    });
+    if (activeDomainSession) {
+      sessionKey = activeDomainSession;
+    }
   }
   const entry = sessionStore[sessionKey];
   const now = Date.now();

@@ -320,6 +320,106 @@ describe("initSessionState domain routing", () => {
 
     expect(result.sessionKey).toBe("agent:main:main");
   });
+
+  it("targets the active domain session for /new when context arrives on main session", async () => {
+    const root = await makeCaseDir("openclaw-domain-reset-target-");
+    const storePath = path.join(root, "sessions.json");
+    const workspaceDir = path.join(root, "workspace");
+    const now = Date.now();
+    await saveSessionStore(storePath, {
+      "agent:main:main": {
+        sessionId: "session-main",
+        updatedAt: now - 15_000,
+        lastChannel: "whatsapp",
+        lastTo: "chat-123",
+      },
+      "agent:main:domain:cerebro": {
+        sessionId: "session-domain",
+        updatedAt: now - 1_000,
+        lastChannel: "whatsapp",
+        lastTo: "chat-123",
+      },
+    });
+    const cfg = {
+      session: { store: storePath, mainKey: "main" },
+      agents: {
+        list: [{ id: "main", default: true }],
+        defaults: {
+          workspace: workspaceDir,
+          domainRouter: {
+            enabled: true,
+            defaultDomain: "general",
+            domains: [{ id: "cerebro", keywords: ["trading", "portfolio"] }],
+          },
+        },
+      },
+    } as OpenClawConfig;
+
+    const result = await initSessionState({
+      ctx: {
+        Body: "/new",
+        SessionKey: "agent:main:main",
+        OriginatingChannel: "whatsapp",
+        OriginatingTo: "chat-123",
+      },
+      cfg,
+      commandAuthorized: true,
+    });
+
+    expect(result.sessionKey).toBe("agent:main:domain:cerebro");
+    expect(result.previousSessionEntry?.sessionId).toBe("session-domain");
+  });
+
+  it("keeps explicit native target session for /new commands", async () => {
+    const root = await makeCaseDir("openclaw-domain-reset-native-target-");
+    const storePath = path.join(root, "sessions.json");
+    const workspaceDir = path.join(root, "workspace");
+    const now = Date.now();
+    await saveSessionStore(storePath, {
+      "agent:main:main": {
+        sessionId: "session-main",
+        updatedAt: now - 15_000,
+        lastChannel: "telegram",
+        lastTo: "chat-123",
+      },
+      "agent:main:domain:cerebro": {
+        sessionId: "session-domain",
+        updatedAt: now - 1_000,
+        lastChannel: "telegram",
+        lastTo: "chat-123",
+      },
+    });
+    const cfg = {
+      session: { store: storePath, mainKey: "main" },
+      agents: {
+        list: [{ id: "main", default: true }],
+        defaults: {
+          workspace: workspaceDir,
+          domainRouter: {
+            enabled: true,
+            defaultDomain: "general",
+            domains: [{ id: "cerebro", keywords: ["trading", "portfolio"] }],
+          },
+        },
+      },
+    } as OpenClawConfig;
+
+    const result = await initSessionState({
+      ctx: {
+        Body: "/new",
+        CommandSource: "native",
+        SessionKey: "telegram:slash:111",
+        CommandTargetSessionKey: "agent:main:main",
+        OriginatingChannel: "telegram",
+        OriginatingTo: "chat-123",
+      },
+      cfg,
+      commandAuthorized: true,
+    });
+
+    expect(result.sessionKey).toBe("agent:main:main");
+    expect(result.previousSessionEntry?.sessionId).toBe("session-main");
+  });
 });
 
 describe("initSessionState reset policy", () => {
